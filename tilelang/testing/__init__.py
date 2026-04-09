@@ -8,7 +8,7 @@ from tilelang.contrib import nvcc
 from tilelang.backend.target import determine_target
 from tilelang.cuda.target import target_is_cuda
 from tilelang.rocm.target import target_is_cdna, target_is_gfx950
-from tvm.testing.utils import Feature, requires_cuda, requires_package, requires_llvm, requires_metal, requires_rocm, _compose
+from tvm.testing.utils import Feature, requires_cuda, requires_package, requires_llvm, requires_metal, requires_rocm, requires_vulkan, _compose
 
 from tilelang.utils.tensor import torch_assert_close as torch_assert_close
 from .perf_regression import process_func, regression
@@ -17,6 +17,7 @@ __all__ = [
     "requires_package",
     "requires_cuda",
     "requires_metal",
+    "requires_vulkan",
     "requires_rocm",
     "requires_llvm",
     "requires_cdna",

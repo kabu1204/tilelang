@@ -108,6 +108,10 @@ def is_cutedsl_target(target: Target) -> bool:
     return target.kind.name == "cuda" and "cutedsl" in target.keys
 
 
+def is_vulkan_target(target: Target) -> bool:
+    return target.kind.name == "vulkan"
+
+
 def pythonic_expr(
     expr: tvm.tirx.PrimExpr,
     dtype_map: dict[str, str] | None = None,
