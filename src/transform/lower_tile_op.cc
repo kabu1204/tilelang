@@ -27,6 +27,7 @@
 #include "cuda/op/builtin.h"
 #include "cuda/target_utils.h"
 #include "cuda/transform/ptx_async_copy_injector.h"
+#include "vulkan/target_utils.h"
 
 #include "../op/reducer.h"
 #include "arith/ir_mutator_with_analyzer.h"
@@ -1105,8 +1106,9 @@ private:
 
     AddWorkspaceCallback add_workspace_callback = [this](int num_elem,
                                                          DataType dtype) {
+      std::string scope = TargetIsVulkan(target_) ? "shared" : "shared.dyn";
       auto workspace =
-          decl_buffer({PrimExpr(num_elem)}, dtype, "workspace", "shared.dyn");
+          decl_buffer({PrimExpr(num_elem)}, dtype, "workspace", scope);
       // Record workspace under the innermost block scope so its lifetime
       // covers the statements that requested it and does not sink into
       // subsequently created inner blocks (e.g., GEMM macro blocks).
@@ -1116,7 +1118,7 @@ private:
         // Fallback: create a temporary frame (should be rare)
         workspace_stack_.emplace_back(Array<Buffer>{workspace});
       }
-      return workspace.access_ptr(kAccessReadWrite);
+      return workspace;
     };
 
     AllocMBarrierCallback mbarrier_callback =

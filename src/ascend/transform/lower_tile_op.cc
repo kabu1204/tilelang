@@ -1192,7 +1192,7 @@ private:
         // Fallback: create a temporary frame (should be rare)
         workspace_stack_.emplace_back(Array<Buffer>{workspace});
       }
-      return workspace.access_ptr(kAccessReadWrite);
+      return workspace;
     };
 
     AllocMBarrierCallback mbarrier_callback =

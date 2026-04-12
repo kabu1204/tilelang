@@ -103,9 +103,9 @@ Stmt LowerFinalizeReducer(const FinalizeReducerOpNode &op,
     // With a validated scale, only power-of-two widths <= 32 need no workspace.
     if (reducing_threads > 32 ||
         (reducing_threads & (reducing_threads - 1)) != 0) {
-      PrimExpr workspace = lower_args.add_workspace(
+      Buffer workspace_buf = lower_args.add_workspace(
           *as_const_int(lower_args.thread_bounds->extent), buffer->dtype);
-      thread_reduce_args.push_back(workspace);
+      thread_reduce_args.push_back(workspace_buf.access_ptr(kAccessReadWrite));
     }
     auto call = Call(buffer->dtype, builtin::call_extern(), thread_reduce_args);
     Stmt body = BufferStore(buffer, call, indices_0);

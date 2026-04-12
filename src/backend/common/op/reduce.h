@@ -648,6 +648,36 @@ template <typename Impl> struct ReduceLowerer {
     reduce::CheckAllReduceWidth(reducing_threads, scale, op_name);
   }
 
+  // Emit one scalar cross-thread reduce step for every output element. The
+  // default lowers to a call of the target's extern AllReduce template;
+  // backends without such a runtime entry point (e.g. Vulkan/SPIR-V)
+  // override this to emit inline TIR instead.
+  static void EmitScalarThreadReduce(const ReduceOpNode &op,
+                                     const LowerArgs &lower_args,
+                                     int reducing_threads, int scale,
+                                     PrimExpr thread_offset,
+                                     PrimExpr all_threads,
+                                     const Buffer &clear_buffer,
+                                     const Array<PrimExpr> &red_indices,
+                                     Array<Stmt> *stmts) {
+    std::string allreduce = Impl::MakeScalarAllReduce(
+        reduce::MakeCodegenReducer(op).value(), reducing_threads, scale,
+        thread_offset, all_threads, lower_args.target);
+    Array<PrimExpr> thread_reduce_args = {StringImm(allreduce),
+                                          BufferLoad(clear_buffer, red_indices)};
+    if (Impl::AllReduceNeedsWorkspace(reducing_threads, scale,
+                                      lower_args.target)) {
+      int workspace_size =
+          static_cast<int>(*as_const_int(lower_args.thread_bounds->extent));
+      Buffer workspace_buf =
+          lower_args.add_workspace(workspace_size, clear_buffer->dtype);
+      thread_reduce_args.push_back(workspace_buf.access_ptr(kAccessReadWrite));
+    }
+    auto call = Call(clear_buffer->dtype, builtin::call_extern(),
+                     thread_reduce_args);
+    stmts->push_back(BufferStore(clear_buffer, call, red_indices));
+  }
+
   static Stmt LowerLocal(const ReduceOpNode &op, const Buffer &src_buffer,
                          const Buffer &dst_buffer,
                          const LowerArgs &lower_args) {
@@ -1042,12 +1072,12 @@ template <typename Impl> struct ReduceLowerer {
           DataType ws_dtype = can_batch_pack
                                   ? clear_buffer->dtype.with_lanes(vsize)
                                   : clear_buffer->dtype;
-          PrimExpr workspace;
+          Buffer workspace_buf;
           bool need_workspace = Impl::AllReduceNeedsWorkspace(
               reducing_threads, thread_step.scale, lower_args.target);
           if (need_workspace) {
             int ws_size = block_threads * eff_batch;
-            workspace = lower_args.add_workspace(ws_size, ws_dtype);
+            workspace_buf = lower_args.add_workspace(ws_size, ws_dtype);
           }
 
           int64_t N_total = 1;
@@ -1107,7 +1137,7 @@ template <typename Impl> struct ReduceLowerer {
                        {BufferLoad(pack_buf, {Integer(0)})});
               Array<PrimExpr> args = {StringImm(allreduce), packed_ptr};
               if (need_workspace) {
-                args.push_back(workspace);
+                args.push_back(workspace_buf.access_ptr(kAccessReadWrite));
               }
               phases.push_back(Evaluate(
                   Call(DataType::Handle(), builtin::call_extern(), args)));
@@ -1152,7 +1182,7 @@ template <typename Impl> struct ReduceLowerer {
 
               Array<PrimExpr> args = {StringImm(allreduce), ptr};
               if (need_workspace) {
-                args.push_back(workspace);
+                args.push_back(workspace_buf.access_ptr(kAccessReadWrite));
               }
               phases.push_back(Evaluate(
                   Call(DataType::Handle(), builtin::call_extern(), args)));
@@ -1225,22 +1255,10 @@ template <typename Impl> struct ReduceLowerer {
           thread_offset = thread_range->min;
           all_threads = thread_range->extent;
         }
-        std::string allreduce = Impl::MakeScalarAllReduce(
-            reduce::MakeCodegenReducer(op).value(), reducing_threads,
-            thread_step.scale, thread_offset, all_threads, lower_args.target);
-        Array<PrimExpr> thread_reduce_args = {
-            StringImm(allreduce), BufferLoad(clear_buffer, red_indices)};
-        if (Impl::AllReduceNeedsWorkspace(reducing_threads, thread_step.scale,
-                                          lower_args.target)) {
-          int workspace_size =
-              static_cast<int>(*as_const_int(lower_args.thread_bounds->extent));
-          PrimExpr workspace =
-              lower_args.add_workspace(workspace_size, clear_buffer->dtype);
-          thread_reduce_args.push_back(workspace);
-        }
-        auto call = Call(clear_buffer->dtype, builtin::call_extern(),
-                         thread_reduce_args);
-        stmts.push_back(BufferStore(clear_buffer, call, red_indices));
+        Impl::EmitScalarThreadReduce(op, lower_args, reducing_threads,
+                                     thread_step.scale, thread_offset,
+                                     all_threads, clear_buffer, red_indices,
+                                     &stmts);
       }
 
       PrimExpr predicate = Bool(true);

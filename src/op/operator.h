@@ -29,7 +29,7 @@
 namespace tvm {
 namespace tl {
 
-using AddWorkspaceCallback = std::function<PrimExpr(int, DataType)>;
+using AddWorkspaceCallback = std::function<tirx::Buffer(int, DataType)>;
 // Allocate a compiler-generated shared mbarrier slot. The optional hint names
 // the backing barrier buffer when the first slot is created; later slots share
 // the same buffer and may ignore the hint.

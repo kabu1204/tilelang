@@ -105,8 +105,9 @@ template <typename Impl> struct FinalizeReducerLowerer {
             lower_args.thread_bounds->extent, static_cast<int>(effective_batch),
             workspace_stride, lower_args.target);
         int ws_size = workspace_stride * static_cast<int>(effective_batch);
-        PrimExpr workspace = lower_args.add_workspace(ws_size, buffer->dtype);
-        Array<PrimExpr> args = {StringImm(allreduce), buffer->data, workspace};
+        Buffer workspace_buf = lower_args.add_workspace(ws_size, buffer->dtype);
+        Array<PrimExpr> args = {StringImm(allreduce), buffer->data,
+                                workspace_buf.access_ptr(kAccessReadWrite)};
         step_stmts.push_back(
             Evaluate(Call(DataType::Handle(), builtin::call_extern(), args)));
         continue;
@@ -118,9 +119,9 @@ template <typename Impl> struct FinalizeReducerLowerer {
       Array<PrimExpr> thread_reduce_args = {StringImm(allreduce),
                                             BufferLoad(buffer, indices_0)};
       if (reducing_threads > Impl::WarpSize(lower_args.target)) {
-        PrimExpr workspace = lower_args.add_workspace(
+        Buffer workspace_buf = lower_args.add_workspace(
             *as_const_int(lower_args.thread_bounds->extent), buffer->dtype);
-        thread_reduce_args.push_back(workspace);
+        thread_reduce_args.push_back(workspace_buf.access_ptr(kAccessReadWrite));
       }
       auto call =
           Call(buffer->dtype, builtin::call_extern(), thread_reduce_args);
