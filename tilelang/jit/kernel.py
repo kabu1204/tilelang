@@ -2,7 +2,7 @@ from __future__ import annotations
 from typing import Any, Generic, Literal, ParamSpec, TypeVar
 from collections.abc import Callable
 
-from tilelang.jit.adapter.utils import is_cutedsl_target, is_metal_target, is_cuda_target, is_hip_target
+from tilelang.jit.adapter.utils import is_cutedsl_target, is_metal_target, is_cuda_target, is_hip_target, is_vulkan_target
 from tvm.tirx import PrimFunc
 
 from tilelang import tvm
@@ -17,6 +17,7 @@ from tilelang.jit.adapter import (
     CuTeDSLKernelAdapter,
     TVMFFIKernelAdapter,
     MetalKernelAdapter,
+    VulkanKernelAdapter,
 )
 from tilelang.profiler import Profiler, TensorSupplyType
 from tilelang.contrib import nvcc as tl_nvcc
@@ -343,8 +344,9 @@ class JITKernel(Generic[_P, _T]):
             # Use TVMFFIKernelAdapter for interoperability with PyTorch via DLPack.
             # But we need to ensure that the runtime is enabled and the runtime module is not None.
             assert artifact.rt_mod is not None, "tvm_ffi backend requires a runtime module."
+            adapter_cls = VulkanKernelAdapter if is_vulkan_target(target) else TVMFFIKernelAdapter
             adapter = create_adapter(
-                TVMFFIKernelAdapter,
+                adapter_cls,
                 params=artifact.params,
                 result_idx=out_idx,
                 target=target,
@@ -456,7 +458,8 @@ class JITKernel(Generic[_P, _T]):
 
         # Create an adapter based on the specified execution backend.
         if execution_backend == "tvm_ffi":
-            adapter = TVMFFIKernelAdapter.from_database(
+            adapter_cls = VulkanKernelAdapter if is_vulkan_target(target) else TVMFFIKernelAdapter
+            adapter = adapter_cls.from_database(
                 params=params,
                 result_idx=result_idx,
                 target=target,

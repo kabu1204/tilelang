@@ -2,6 +2,7 @@ import os
 
 from tilelang.cache.kernel_cache import KernelCache
 from tilelang.jit import JITKernel
+from tilelang.jit.adapter.vulkan import get_vulkan_export_args
 
 
 class TVMFFIKernelCache(KernelCache):
@@ -9,6 +10,9 @@ class TVMFFIKernelCache(KernelCache):
 
     @staticmethod
     def _get_export_kwargs(kernel: JITKernel) -> dict:
+        vulkan_args = get_vulkan_export_args(kernel.adapter.target)
+        if vulkan_args is not None:
+            return vulkan_args
         artifact = getattr(kernel, "artifact", None)
         target_host = getattr(artifact, "target_host", None)
         target_host_kind = getattr(getattr(target_host, "kind", None), "name", None)

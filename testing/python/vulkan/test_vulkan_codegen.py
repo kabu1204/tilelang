@@ -7,6 +7,7 @@ through TVM's Vulkan codegen without requiring a Vulkan runtime device.
 import os
 
 import faulthandler
+import numpy as np
 import pytest
 import tilelang
 from tilelang import tvm as tvm
@@ -429,10 +430,40 @@ def test_vulkan_codegen_reduce_max_shared():
 def test_vulkan_codegen_reduce_sum_fragment():
     assert_vulkan_codegen(reduce_sum_fragment(64, 64))
 
-def test_vulkan_compile_rejected():
-    with pytest.raises(ValueError):
-        tilelang.compile(elemwise_add(16), out_idx=[2], target="vulkan")
+@tilelang.testing.requires_vulkan
+def test_vulkan_execute_elemwise_add():
+    N = 1024
+    func = elemwise_add(N)
+    target = make_test_vulkan_target()
+    jit_kernel = tilelang.compile(func, out_idx=[2], target=target)
 
+    dev = tvm.vulkan(0)
+    a_np = np.random.randn(N).astype("float32")
+    b_np = np.random.randn(N).astype("float32")
+    a = tvm.runtime.tensor(a_np, dev)
+    b = tvm.runtime.tensor(b_np, dev)
+    c = jit_kernel(a, b)
+
+    assert c.device.type == "vulkan"
+    np.testing.assert_allclose(c.copyto(tvm.cpu()).numpy(), a_np + b_np, atol=1e-5)
+
+@tilelang.testing.requires_vulkan
+def test_vulkan_execute_matmul():
+    M, N, K = 64, 64, 64
+    block_M, block_N, block_K = 16, 16, 16
+    func = matmul(M, N, K, block_M, block_N, block_K)
+    target = make_test_vulkan_target()
+    jit_kernel = tilelang.compile(func, out_idx=[2], target=target)
+
+    dev = tvm.vulkan(0)
+    a_np = np.random.randn(M, K).astype("float32")
+    b_np = np.random.randn(K, N).astype("float32")
+    a = tvm.runtime.tensor(a_np, dev)
+    b = tvm.runtime.tensor(b_np, dev)
+    c = jit_kernel(a, b)
+
+    assert c.device.type == "vulkan"
+    np.testing.assert_allclose(c.copyto(tvm.cpu()).numpy(), a_np @ b_np, atol=1e-2)
 
 @requires_vulkan_codegen
 def test_vulkan_test_target_attrs():
