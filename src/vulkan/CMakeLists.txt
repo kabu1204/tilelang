@@ -8,3 +8,9 @@ file(GLOB TILE_LANG_VULKAN_ALWAYS_SRCS
   src/vulkan/op/*.cc
 )
 list(APPEND TILE_LANG_SRCS ${TILE_LANG_VULKAN_ALWAYS_SRCS})
+
+if(NOT USE_VULKAN)
+  return()
+endif()
+
+message(STATUS "Building TileLang with TVM Vulkan backend support")

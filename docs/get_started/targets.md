@@ -12,11 +12,12 @@ dictionary when you need options such as GPU architecture or CPU model. The most
 
 | Base name | Description |
 | --------- | ----------- |
-| `auto` | Detects CUDA → HIP → Metal in that order. Useful when running the same script across machines. |
+| `auto` | Detects CUDA → HIP → Metal → Vulkan in that order. Useful when running the same script across machines. |
 | `cuda` | NVIDIA GPUs. Use a config dict for options such as `{"kind": "cuda", "arch": "sm_80"}`. |
 | `cutedsl` | NVIDIA CUTLASS/CuTe DSL backend. Requires `nvidia-cutlass-dsl`. |
 | `hip` | AMD GPUs via ROCm. Use a config dict for options such as `{"kind": "hip", "mcpu": "gfx90a"}`. |
 | `metal` | Apple Silicon GPUs (arm64 Macs). |
+| `vulkan` | Vulkan/SPIR-V code generation. Supports `tilelang.lower()`, `tilelang.compile()`, and `@tilelang.jit()` via `tvm_ffi` execution backend. Uses TVM tensors; no automatic PyTorch tensor conversion. |
 | `llvm` | CPU execution. Use a config dict for options such as `{"kind": "llvm", "mtriple": "x86_64-linux-gnu"}`. |
 | `webgpu` | Browser / WebGPU runtimes. |
 | `c` | Emit plain C source for inspection or custom toolchains. |
@@ -40,7 +41,7 @@ Most TileLang APIs that accept a target, such as `tilelang.compile`, `tilelang.j
 same input forms:
 
 ```python
-target = "auto"  # detect CUDA, HIP, or Metal
+target = "auto"  # detect CUDA, HIP, Metal, or Vulkan
 target = "cuda"  # bare TVM target kind
 target = {"kind": "cuda", "arch": "sm_90"}  # target config dict
 target = tvm.target.Target({"kind": "cuda"})  # already-built TVM Target
@@ -112,6 +113,29 @@ This produces NVCC flags equivalent to:
 When `code` contains more than one entry, TileLang emits a fat binary (`fatbin`) because NVCC does not allow
 `--cubin` output with multiple GPU code instances.
 
+## Vulkan Notes
+
+TileLang supports `vulkan` as a first-class target for code generation and
+execution via the `tvm_ffi` backend using TVM's Vulkan runtime.
+
+- `tilelang.lower(..., target="vulkan")` — codegen-only; produces SPIR-V
+- `tilelang.compile(..., target="vulkan")` — builds and exports a Vulkan module
+- `@tilelang.jit(target="vulkan")` — JIT-compiles and runs the kernel
+
+**Execution model:** Vulkan kernels accept only **TVM tensors** allocated on the
+Vulkan device. Automatic PyTorch/NumPy tensor conversion is not supported for
+Vulkan (in contrast to CUDA, HIP, and Metal targets). The Cython and
+NVRTC execution backends are unavailable for Vulkan.
+
+If you are evaluating Vulkan, especially for Qualcomm Adreno GPUs, see
+[Vulkan and Adreno Integration Notes](../compiler_internals/vulkan_adreno_integration.md).
+
+For now:
+- treat `vulkan` as the backend family
+- treat `adreno` as target metadata and tuning information
+- `auto` target selection continues to prefer CUDA, HIP, and Metal before using Vulkan as a fallback
+
+
 ### Advanced: Specify Exact Hardware
 
 When you already know the precise GPU model, you can encode it in the target config via `arch="sm_XX"` or by
@@ -182,6 +206,12 @@ prefer config dictionaries over CLI-style strings.
   the target kind. Any invalid option will surface as a target-construction error.
 - If CUDA `code` fails validation, make sure it is a list of exact SM code tokens, for example
   `["sm_100a", "sm_103a"]`, not a comma-separated string.
+- When targeting `vulkan`, inputs and outputs must be TVM tensors allocated on the Vulkan device
+  (e.g. via `tvm.runtime.empty(shape, dtype, tvm.vulkan(0))`). PyTorch tensors cannot be passed
+  directly to Vulkan kernels.
+- TileLang does not inject extra Vulkan capability defaults into the public target path. If you need
+  specific Vulkan target attributes, pass them explicitly through a TVM target string or
+  `tvm.target.Target(...)`.
 - Runtime errors such as “no kernel image is available” usually mean the `arch` value does not match the GPU you are
   running on. Try dropping the flag or switching to the correct compute capability.
 - When targeting multiple environments, use `auto` for convenience and override with an explicit config only when
