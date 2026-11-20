@@ -257,9 +257,12 @@ public:
     Target target = Target::Current(false);
     bool verbose = tl_config::VectorizePlannerVerboseEnabled();
 
-    vector_load_bits_max_ = initial_vector_size_ = loop_extent_vector_size_ =
-        MaxVectorLoadBits(
-            target, VectorizeFindMemoryAccess::MaySupportVectorize256(node));
+    vector_load_bits_max_ = MaxVectorLoadBits(
+        target, VectorizeFindMemoryAccess::MaySupportVectorize256(node));
+    // Vulkan SPIR-V OpTypeVector only supports 2, 3, or 4 components; 8- and
+    // 16-component vectors require the OpenCL-only Vector16 capability.
+    initial_vector_size_ = loop_extent_vector_size_ =
+        TargetIsVulkan(target) ? 4 : vector_load_bits_max_;
 
     // Check if For body contains SeqStmt (multiple statements).
     // When there's SeqStmt, we use conservative strategy - treating local

@@ -13,7 +13,7 @@ namespace tvm {
 namespace tl {
 
 bool TargetIsVulkan(Target target) {
-  return target->GetTargetDeviceType() == kDLVulkan;
+  return target.defined() && target->GetTargetDeviceType() == kDLVulkan;
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

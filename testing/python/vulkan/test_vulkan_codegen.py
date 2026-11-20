@@ -30,17 +30,17 @@ def _lower_to_spirv(func) -> str:
     return src
 
 
-def _tiled_gemm_kernel(M, N, K, block_M=16, block_N=16, block_K=16):
+def _tiled_gemm_kernel(M, N, K, block_M=16, block_N=16, block_K=16, dtype=T.float32, threads=64):
     @T.prim_func
     def main(
-        A: T.Tensor((M, K), T.float32),
-        B: T.Tensor((K, N), T.float32),
-        C: T.Tensor((M, N), T.float32),
+        A: T.Tensor((M, K), dtype),
+        B: T.Tensor((K, N), dtype),
+        C: T.Tensor((M, N), dtype),
     ):
-        with T.Kernel(T.ceildiv(N, block_N), T.ceildiv(M, block_M), threads=64) as (bx, by):
-            A_shared = T.alloc_shared((block_M, block_K), T.float32)
-            B_shared = T.alloc_shared((block_K, block_N), T.float32)
-            C_local = T.alloc_fragment((block_M, block_N), T.float32)
+        with T.Kernel(T.ceildiv(N, block_N), T.ceildiv(M, block_M), threads=threads) as (bx, by):
+            A_shared = T.alloc_shared((block_M, block_K), dtype)
+            B_shared = T.alloc_shared((block_K, block_N), dtype)
+            C_local = T.alloc_fragment((block_M, block_N), dtype)
             T.clear(C_local)
             for ko in T.Pipelined(T.ceildiv(K, block_K), num_stages=0):
                 T.copy(A[by * block_M, ko * block_K], A_shared)
@@ -116,12 +116,14 @@ def test_vulkan_target_normalization():
 def test_vulkan_codegen_tileops():
     for func in (
         _tiled_gemm_kernel(32, 32, 32),
+        _tiled_gemm_kernel(16, 64, 16, block_M=16, block_N=64, block_K=16, dtype=T.float16, threads=128),
         _transpose_kernel(16, 8),
         _reduce_fragment_kernel(16, 32),
         _finalize_reducer_kernel(16, 32),
     ):
         src = _lower_to_spirv(func)
         assert "BufferBlock" not in src
+        assert "OpTypeVector %half 8" not in src
 
 
 @tilelang.testing.requires_vulkan
@@ -132,6 +134,16 @@ def test_vulkan_execute_gemm():
     b = torch.randn(K, N, dtype=torch.float32)
     c = kernel(a, b)
     torch.testing.assert_close(c, a @ b, rtol=1e-4, atol=1e-4)
+
+    fp16_kernel = tilelang.compile(
+        _tiled_gemm_kernel(16, 64, 16, block_M=16, block_N=64, block_K=16, dtype=T.float16, threads=128),
+        out_idx=[2],
+        target="vulkan",
+    )
+    a16 = torch.randn(16, 16, dtype=torch.float16)
+    b16 = torch.randn(16, 64, dtype=torch.float16)
+    c16 = fp16_kernel(a16, b16)
+    torch.testing.assert_close(c16, a16 @ b16, rtol=1e-2, atol=1e-2)
 
 
 @tilelang.testing.requires_vulkan
