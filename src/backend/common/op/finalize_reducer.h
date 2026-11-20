@@ -26,6 +26,54 @@ using namespace tirx;
 using namespace ffi;
 
 template <typename Impl> struct FinalizeReducerLowerer {
+  static void EmitStep(const FinalizeReducerOpNode &op,
+                       const LowerArgs &lower_args, const Buffer &buffer,
+                       const Fragment &layout, const Array<PrimExpr> &indices_0,
+                       int reducing_threads, int scale, int64_t effective_batch,
+                       Array<Stmt> *step_stmts) {
+    std::array op_names{"tl::SumOp",    "tl::MaxOp",   "tl::MinOp",
+                        "tl::BitAndOp", "tl::BitOrOp", "tl::BitXorOp"};
+    auto op_str = op_names[static_cast<int>(op.op)];
+    auto thread_offset = lower_args.thread_bounds->min;
+    bool use_batch = effective_batch > 1 &&
+                     reducing_threads > Impl::WarpSize(lower_args.target);
+
+    if (use_batch) {
+      int workspace_stride =
+          static_cast<int>(*as_const_int(lower_args.thread_bounds->extent));
+      std::string allreduce = Impl::MakeBatchAllReduce(
+          op_str, reducing_threads, scale, thread_offset,
+          lower_args.thread_bounds->extent, static_cast<int>(effective_batch),
+          workspace_stride, lower_args.target);
+      int ws_size = workspace_stride * static_cast<int>(effective_batch);
+      Buffer workspace_buf = lower_args.add_workspace(ws_size, buffer->dtype);
+      Array<PrimExpr> args = {StringImm(allreduce), buffer->data,
+                              workspace_buf.access_ptr(kAccessReadWrite)};
+      step_stmts->push_back(
+          Evaluate(Call(DataType::Handle(), builtin::call_extern(), args)));
+      return;
+    }
+
+    std::string allreduce = Impl::MakeScalarAllReduce(
+        op_str, reducing_threads, scale, thread_offset,
+        lower_args.thread_bounds->extent, lower_args.target);
+    Array<PrimExpr> thread_reduce_args = {StringImm(allreduce),
+                                          BufferLoad(buffer, indices_0)};
+    if (reducing_threads > Impl::WarpSize(lower_args.target)) {
+      Buffer workspace_buf = lower_args.add_workspace(
+          *as_const_int(lower_args.thread_bounds->extent), buffer->dtype);
+      thread_reduce_args.push_back(workspace_buf.access_ptr(kAccessReadWrite));
+    }
+    auto call = Call(buffer->dtype, builtin::call_extern(), thread_reduce_args);
+    Stmt body = BufferStore(buffer, call, indices_0);
+
+    for (int i = layout->OutputDim() - 1; i >= 0; i--) {
+      body = For(indices_0[i].as<Var>().value(), 0, layout->OutputShape()[i],
+                 ForKind::kParallel, body);
+    }
+    step_stmts->push_back(body);
+  }
+
   static Stmt Lower(const FinalizeReducerOpNode &op,
                     const LowerArgs &lower_args, arith::Analyzer *) {
     auto buffer = lower_args.buffer_remap[op.reducer];
@@ -62,11 +110,6 @@ template <typename Impl> struct FinalizeReducerLowerer {
       }
     }
 
-    std::array op_names{"tl::SumOp",    "tl::MaxOp",   "tl::MinOp",
-                        "tl::BitAndOp", "tl::BitOrOp", "tl::BitXorOp"};
-    auto op_str = op_names[static_cast<int>(op.op)];
-    auto thread_offset = lower_args.thread_bounds->min;
-
     int64_t layout_batch_size = 1;
     for (int i = 0; i < layout->OutputDim(); ++i) {
       const int64_t *p = as_const_int(layout->OutputShape()[i]);
@@ -93,45 +136,8 @@ template <typename Impl> struct FinalizeReducerLowerer {
     for (const auto &[reducing_threads, scale] : steps) {
       reduce::CheckAllReduceWidth(reducing_threads, scale,
                                   "tl.finalize_reducer");
-
-      bool use_batch = effective_batch > 1 &&
-                       reducing_threads > Impl::WarpSize(lower_args.target);
-
-      if (use_batch) {
-        int workspace_stride =
-            static_cast<int>(*as_const_int(lower_args.thread_bounds->extent));
-        std::string allreduce = Impl::MakeBatchAllReduce(
-            op_str, reducing_threads, scale, thread_offset,
-            lower_args.thread_bounds->extent, static_cast<int>(effective_batch),
-            workspace_stride, lower_args.target);
-        int ws_size = workspace_stride * static_cast<int>(effective_batch);
-        Buffer workspace_buf = lower_args.add_workspace(ws_size, buffer->dtype);
-        Array<PrimExpr> args = {StringImm(allreduce), buffer->data,
-                                workspace_buf.access_ptr(kAccessReadWrite)};
-        step_stmts.push_back(
-            Evaluate(Call(DataType::Handle(), builtin::call_extern(), args)));
-        continue;
-      }
-
-      std::string allreduce = Impl::MakeScalarAllReduce(
-          op_str, reducing_threads, scale, thread_offset,
-          lower_args.thread_bounds->extent, lower_args.target);
-      Array<PrimExpr> thread_reduce_args = {StringImm(allreduce),
-                                            BufferLoad(buffer, indices_0)};
-      if (reducing_threads > Impl::WarpSize(lower_args.target)) {
-        Buffer workspace_buf = lower_args.add_workspace(
-            *as_const_int(lower_args.thread_bounds->extent), buffer->dtype);
-        thread_reduce_args.push_back(workspace_buf.access_ptr(kAccessReadWrite));
-      }
-      auto call =
-          Call(buffer->dtype, builtin::call_extern(), thread_reduce_args);
-      Stmt body = BufferStore(buffer, call, indices_0);
-
-      for (int i = layout->OutputDim() - 1; i >= 0; i--) {
-        body = For(indices_0[i].as<Var>().value(), 0, layout->OutputShape()[i],
-                   ForKind::kParallel, body);
-      }
-      step_stmts.push_back(body);
+      Impl::EmitStep(op, lower_args, buffer, layout, indices_0,
+                     reducing_threads, scale, effective_batch, &step_stmts);
     }
 
     // Optional logical seed: after the collective every physical slot holds

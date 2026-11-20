@@ -68,15 +68,9 @@ class VulkanKernelAdapter(TVMFFIKernelAdapter):
         dev = tvm.vulkan(0)
 
         param_dtype_strs = [str(p.dtype) for p in self.params]
-        param_shapes: list[list[int | tirx.Var]] = []
-        for param in self.params:
-            native_shape: list[int | tirx.Var] = []
-            for dim in param.shape:
-                if isinstance(dim, tirx.IntImm):
-                    native_shape.append(int(dim))
-                else:
-                    native_shape.append(dim)
-            param_shapes.append(native_shape)
+        param_shapes: list[list[int | tirx.Var]] = [
+            [int(dim) if isinstance(dim, tirx.IntImm) else dim for dim in param.shape] for param in self.params
+        ]
 
         dynamic_symbolic_map = self.dynamic_symbolic_map
         if dynamic_symbolic_map is None:
@@ -115,8 +109,8 @@ class VulkanKernelAdapter(TVMFFIKernelAdapter):
                 flavor = "numpy"
 
             bound_args: list[Any] = [None] * len(all_params)
-            copyback_torch: list[tuple[int, torch.Tensor, TVMTensor]] = []
-            copyback_numpy: list[tuple[int, np.ndarray, TVMTensor]] = []
+            copyback_torch: list[tuple[torch.Tensor, TVMTensor]] = []
+            copyback_numpy: list[tuple[np.ndarray, TVMTensor]] = []
 
             ins_idx = 0
             for i in range(len(all_params)):
@@ -132,13 +126,13 @@ class VulkanKernelAdapter(TVMFFIKernelAdapter):
                     np_arr = np.ascontiguousarray(value.detach().cpu().numpy())
                     vk_tensor = tvm.runtime.tensor(np_arr, dev)
                     bound_args[i] = vk_tensor
-                    copyback_torch.append((i, value, vk_tensor))
+                    copyback_torch.append((value, vk_tensor))
                 elif isinstance(value, np.ndarray):
                     np_arr = np.ascontiguousarray(value)
                     vk_tensor = tvm.runtime.tensor(np_arr, dev)
                     bound_args[i] = vk_tensor
                     if value.flags.writeable:
-                        copyback_numpy.append((i, value, vk_tensor))
+                        copyback_numpy.append((value, vk_tensor))
                 else:
                     raise TypeError(
                         "Vulkan kernels accept TVM tensors, numpy arrays, or torch tensors for buffer "
@@ -158,13 +152,9 @@ class VulkanKernelAdapter(TVMFFIKernelAdapter):
 
             executable(*bound_args)
 
-            for param_idx, value, vk_tensor in copyback_torch:
-                if param_idx in result_idx:
-                    continue
+            for value, vk_tensor in copyback_torch:
                 value.copy_(torch.from_numpy(vk_tensor.numpy()).to(value.device))
-            for param_idx, value, vk_tensor in copyback_numpy:
-                if param_idx in result_idx:
-                    continue
+            for value, vk_tensor in copyback_numpy:
                 value[...] = vk_tensor.numpy()
 
             if len(result_idx) == 0:

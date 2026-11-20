@@ -73,7 +73,6 @@ compiler_internals/letstmt_inline
 compiler_internals/inject_fence_proxy
 compiler_internals/tensor_checks
 compiler_internals/metal_tilelang_development
-compiler_internals/vulkan_adreno_integration
 :::
 
 :::{toctree}

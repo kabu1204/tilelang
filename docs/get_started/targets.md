@@ -17,7 +17,7 @@ dictionary when you need options such as GPU architecture or CPU model. The most
 | `cutedsl` | NVIDIA CUTLASS/CuTe DSL backend. Requires `nvidia-cutlass-dsl`. |
 | `hip` | AMD GPUs via ROCm. Use a config dict for options such as `{"kind": "hip", "mcpu": "gfx90a"}`. |
 | `metal` | Apple Silicon GPUs (arm64 Macs). |
-| `vulkan` | Vulkan/SPIR-V code generation. Supports `tilelang.lower()`, `tilelang.compile()`, and `@tilelang.jit()` via `tvm_ffi` execution backend. Uses TVM tensors; no automatic PyTorch tensor conversion. |
+| `vulkan` | Vulkan/SPIR-V code generation. Supports `tilelang.lower()`, `tilelang.compile()`, and `@tilelang.jit()` via `tvm_ffi` with TVM, PyTorch, and NumPy tensors. |
 | `llvm` | CPU execution. Use a config dict for options such as `{"kind": "llvm", "mtriple": "x86_64-linux-gnu"}`. |
 | `webgpu` | Browser / WebGPU runtimes. |
 | `c` | Emit plain C source for inspection or custom toolchains. |
@@ -119,21 +119,20 @@ TileLang supports `vulkan` as a first-class target for code generation and
 execution via the `tvm_ffi` backend using TVM's Vulkan runtime.
 
 - `tilelang.lower(..., target="vulkan")` — codegen-only; produces SPIR-V
-- `tilelang.compile(..., target="vulkan")` — builds and exports a Vulkan module
+- `tilelang.compile(..., target="vulkan")` — builds and executes a Vulkan module
 - `@tilelang.jit(target="vulkan")` — JIT-compiles and runs the kernel
 
-**Execution model:** Vulkan kernels accept only **TVM tensors** allocated on the
-Vulkan device. Automatic PyTorch/NumPy tensor conversion is not supported for
-Vulkan (in contrast to CUDA, HIP, and Metal targets). The Cython and
-NVRTC execution backends are unavailable for Vulkan.
+**Target & Execution model:** Passing `target="vulkan"` probes local Vulkan
+device 0 when available and falls back to a Vulkan 1.1 / SPIR-V 1.3 baseline
+(`supports_storage_buffer_storage_class=True`, `max_shared_memory_per_block=32768`)
+for offline lowering. `VulkanKernelAdapter` accepts Vulkan-resident TVM tensors
+as well as CPU/GPU `torch.Tensor` and `np.ndarray` values (automatically staged
+to/from `tvm.vulkan(0)`). The Cython and NVRTC execution backends are unavailable
+for Vulkan.
 
-If you are evaluating Vulkan, especially for Qualcomm Adreno GPUs, see
-[Vulkan and Adreno Integration Notes](../compiler_internals/vulkan_adreno_integration.md).
-
-For now:
-- treat `vulkan` as the backend family
-- treat `adreno` as target metadata and tuning information
-- `auto` target selection continues to prefer CUDA, HIP, and Metal before using Vulkan as a fallback
+For Qualcomm Adreno GPUs, treat `vulkan` as the backend family and pass `adreno`
+capabilities through target config dictionaries. `auto` target selection
+continues to prefer CUDA, HIP, and Metal before falling back to Vulkan.
 
 
 ### Advanced: Specify Exact Hardware
@@ -206,12 +205,10 @@ prefer config dictionaries over CLI-style strings.
   the target kind. Any invalid option will surface as a target-construction error.
 - If CUDA `code` fails validation, make sure it is a list of exact SM code tokens, for example
   `["sm_100a", "sm_103a"]`, not a comma-separated string.
-- When targeting `vulkan`, inputs and outputs must be TVM tensors allocated on the Vulkan device
-  (e.g. via `tvm.runtime.empty(shape, dtype, tvm.vulkan(0))`). PyTorch tensors cannot be passed
-  directly to Vulkan kernels.
-- TileLang does not inject extra Vulkan capability defaults into the public target path. If you need
-  specific Vulkan target attributes, pass them explicitly through a TVM target string or
-  `tvm.target.Target(...)`.
+- When targeting `vulkan`, use `tvm.vulkan(0)` tensors for zero-copy device execution, or pass
+  `torch.Tensor` / `np.ndarray` inputs for automatic staging through `VulkanKernelAdapter`.
+- When `target="vulkan"` has no attached Vulkan device, TileLang falls back to a Vulkan 1.1 / SPIR-V 1.3
+  baseline config; pass an explicit target config dict (`{"kind": "vulkan", ...}`) to override device attributes.
 - Runtime errors such as “no kernel image is available” usually mean the `arch` value does not match the GPU you are
   running on. Try dropping the flag or switching to the correct compute capability.
 - When targeting multiple environments, use `auto` for convenience and override with an explicit config only when
