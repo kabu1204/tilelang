@@ -21,13 +21,33 @@ requires_vulkan_codegen = pytest.mark.skipif(
 )
 
 
-def _lower_to_spirv(func) -> str:
-    target = determine_target("vulkan", return_object=True)
+def _lower_to_spirv(func, target=None) -> str:
+    if target is None:
+        target = determine_target("vulkan", return_object=True)
     with tvm.transform.PassContext(), target:
         artifact = tilelang.lower(func, target=target)
     src = artifact.kernel_source
     assert src and len(src) > 0
     return src
+
+
+_ADRENO_750_TARGET = {
+    "kind": "vulkan",
+    "keys": ["adreno", "vulkan", "gpu"],
+    "device": "adreno",
+    "supports_float16": True,
+    "supports_float32": True,
+    "supports_int32": True,
+    "supports_int16": True,
+    "supports_int8": True,
+    "supports_16bit_buffer": True,
+    "supports_8bit_buffer": True,
+    "supports_storage_buffer_storage_class": True,
+    "max_num_threads": 256,
+    "max_threads_per_block": 1024,
+    "max_shared_memory_per_block": 32768,
+    "thread_warp_size": 1,
+}
 
 
 def _tiled_gemm_kernel(M, N, K, block_M=16, block_N=16, block_K=16, dtype=T.float32, threads=64):
@@ -114,16 +134,18 @@ def test_vulkan_target_normalization():
 
 @requires_vulkan_codegen
 def test_vulkan_codegen_tileops():
-    for func in (
-        _tiled_gemm_kernel(32, 32, 32),
-        _tiled_gemm_kernel(16, 64, 16, block_M=16, block_N=64, block_K=16, dtype=T.float16, threads=128),
-        _transpose_kernel(16, 8),
-        _reduce_fragment_kernel(16, 32),
-        _finalize_reducer_kernel(16, 32),
-    ):
-        src = _lower_to_spirv(func)
-        assert "BufferBlock" not in src
-        assert "OpTypeVector %half 8" not in src
+    adreno_target = determine_target(_ADRENO_750_TARGET, return_object=True)
+    for target in (None, adreno_target):
+        for func in (
+            _tiled_gemm_kernel(32, 32, 32),
+            _tiled_gemm_kernel(16, 64, 16, block_M=16, block_N=64, block_K=16, dtype=T.float16, threads=128),
+            _transpose_kernel(16, 8),
+            _reduce_fragment_kernel(16, 32),
+            _finalize_reducer_kernel(16, 32),
+        ):
+            src = _lower_to_spirv(func, target=target)
+            assert "BufferBlock" not in src
+            assert "OpTypeVector %half 8" not in src
 
 
 @tilelang.testing.requires_vulkan
