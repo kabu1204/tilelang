@@ -6,6 +6,7 @@
 file(GLOB TILE_LANG_VULKAN_ALWAYS_SRCS
   src/vulkan/target_utils.cc
   src/vulkan/op/*.cc
+  src/vulkan/transform/*.cc
 )
 list(APPEND TILE_LANG_SRCS ${TILE_LANG_VULKAN_ALWAYS_SRCS})
 

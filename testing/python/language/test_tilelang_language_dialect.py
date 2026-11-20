@@ -180,6 +180,7 @@ def test_upstream_vendor_tir_exports_are_classified():
         "tilelang.cpu.language",
         "tilelang.metal.language",
         "tilelang.rocm.language",
+        "tilelang.vulkan.language",
         "tilelang.webgpu.language",
     ],
 )
@@ -197,6 +198,7 @@ def test_non_cuda_dialects_do_not_export_cuda_symbols(module_name):
         "tilelang.cpu.language",
         "tilelang.cuda.language",
         "tilelang.metal.language",
+        "tilelang.vulkan.language",
         "tilelang.webgpu.language",
     ],
 )
@@ -208,9 +210,11 @@ def test_non_rocm_dialects_do_not_export_rocm_symbols(module_name):
 
 def test_common_only_dialects_match_common_surface():
     from tilelang.cpu import language as cpu_language
+    from tilelang.vulkan import language as vulkan_language
     from tilelang.webgpu import language as webgpu_language
 
     assert set(cpu_language.__all__) == set(T_comm.__all__)
+    assert set(vulkan_language.__all__) == set(T_comm.__all__)
     assert set(webgpu_language.__all__) == set(T_comm.__all__)
 
 

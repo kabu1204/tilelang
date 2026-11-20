@@ -22,13 +22,29 @@ def check_vulkan_availability() -> bool:
         return False
 
 
+_VK_API_VERSION_1_1 = (1 << 22) | (1 << 12)
+_SPIRV_VERSION_1_3 = 0x10300
+
+
 def _vulkan_target_config() -> dict[str, object]:
-    return {"kind": "vulkan", "keys": ["vulkan", "gpu"]}
+    return {
+        "kind": "vulkan",
+        "keys": ["vulkan", "gpu"],
+        "supports_storage_buffer_storage_class": True,
+        "vulkan_api_version": _VK_API_VERSION_1_1,
+        "max_spirv_version": _SPIRV_VERSION_1_3,
+        "supports_float32": True,
+        "supports_int32": True,
+        "max_threads_per_block": 256,
+        "max_num_threads": 256,
+        "max_shared_memory_per_block": 32768,
+        "thread_warp_size": 1,
+    }
 
 
 def _detect_vulkan_target() -> Target | None:
     if check_vulkan_availability():
-        return Target("vulkan -from_device=0")
+        return Target({"kind": "vulkan", "from_device": 0})
     return None
 
 
@@ -41,9 +57,12 @@ def normalize_vulkan_target(target: TargetLike) -> Target | None:
         if target.get("kind") != "vulkan":
             return None
         return Target(target)
-    if target.strip() != "vulkan":
-        return None
-    return Target(_vulkan_target_config())
+    if isinstance(target, str) and target.strip() == "vulkan":
+        detected = _detect_vulkan_target()
+        if detected is not None:
+            return detected
+        return Target(_vulkan_target_config())
+    return None
 
 
 def target_is_vulkan(target: Target) -> bool:

@@ -16,6 +16,7 @@ def test_builtin_backend_modules_are_explicit():
         "cpu": (("c", "llvm"), ["cython", "tvm_ffi"]),
         "metal": (("metal",), ["torch", "tvm_ffi"]),
         "webgpu": (("webgpu",), ["tvm_ffi"]),
+        "vulkan": (("vulkan",), ["tvm_ffi"]),
         "ascend": (("ascend",), ["tvm_ffi", "cython"]),
         "pto": (("ascend",), ["pto"]),
     }
@@ -69,6 +70,7 @@ def test_backend_variants_require_target_predicates():
         ("hip", "rocm", "hip"),
         ("metal", "metal", "metal"),
         ("webgpu", "webgpu", "webgpu"),
+        ("vulkan", "vulkan", "vulkan"),
     ],
 )
 def test_backend_methods_are_the_primary_component_interface(target_kind: str, backend_name: str, component_name: str):

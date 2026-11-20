@@ -254,6 +254,8 @@ markers = [
     "llvm: Mark a test as using LLVM",
     "metal: Mark a test as using Metal",
     "rocm: Mark a test as using ROCm",
+    "ascend: Mark a test as using Ascend",
+    "vulkan: Mark a test as using Vulkan",
 ]
 
 [tool.cibuildwheel]

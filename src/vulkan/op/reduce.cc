@@ -43,13 +43,10 @@ struct Reduce : backend::ReduceLowerer<Reduce> {
 
   // Emit the cross-thread butterfly reduce inline through a shared-memory
   // workspace instead of calling an extern tl::AllReduce template.
-  static void EmitScalarThreadReduce(const ReduceOpNode &op,
-                                     const LowerArgs &lower_args,
-                                     int reducing_threads, int scale,
-                                     PrimExpr thread_offset, PrimExpr,
-                                     const Buffer &clear_buffer,
-                                     const Array<PrimExpr> &red_indices,
-                                     Array<Stmt> *stmts) {
+  static void EmitScalarThreadReduce(
+      const ReduceOpNode &op, const LowerArgs &lower_args, int reducing_threads,
+      int scale, PrimExpr thread_offset, PrimExpr, const Buffer &clear_buffer,
+      const Array<PrimExpr> &red_indices, Array<Stmt> *stmts) {
     int ws_size =
         static_cast<int>(*as_const_int(lower_args.thread_bounds->extent));
     Buffer workspace = lower_args.add_workspace(ws_size, clear_buffer->dtype);
@@ -60,14 +57,14 @@ struct Reduce : backend::ReduceLowerer<Reduce> {
     };
     for (int offset = reducing_threads / 2; offset >= scale; offset /= 2) {
       stmts->push_back(sync_shared());
-      stmts->push_back(BufferStore(
-          workspace, BufferLoad(clear_buffer, red_indices), {tid}));
+      stmts->push_back(
+          BufferStore(workspace, BufferLoad(clear_buffer, red_indices), {tid}));
       stmts->push_back(sync_shared());
       PrimExpr partner = BufferLoad(workspace, {tid ^ PrimExpr(offset)});
       stmts->push_back(BufferStore(
           clear_buffer,
-          backend::reduce::MakeReduce(op, 1, BufferLoad(clear_buffer, red_indices),
-                                      partner),
+          backend::reduce::MakeReduce(
+              op, 1, BufferLoad(clear_buffer, red_indices), partner),
           red_indices));
     }
   }
