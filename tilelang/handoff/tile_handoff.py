@@ -31,8 +31,11 @@ from tilelang import tvm
 from tilelang.engine.lower import extrac_params
 from tilelang.engine.param import KernelParam
 from tilelang.jit.kernel import JITKernel
+from tilelang.language.copy_op import copy as _tl_copy
 from tvm import arith, ir, tirx
 from tvm.target import Target
+
+from .uma import UMABufferPair, alloc_uma_tensor_pair, sync_vulkan_uma
 
 TargetLike = str | dict[str, object] | Target
 
@@ -102,6 +105,18 @@ class KernelGridInfo:
     output_specs: tuple[OutputTileSpec, ...]
 
 
+@dataclass(frozen=True)
+class ReductionLoopInfo:
+    """Metadata describing an interruptible inner serial K-reduction loop."""
+
+    loop_var_name: str
+    num_k_steps: int
+    acc_name: str
+    acc_shape: tuple[int, ...]
+    acc_dtype: str
+    acc_bytes: int
+
+
 @dataclass
 class HandoffResult:
     """Execution summary and outputs produced by :class:`PreemptiveTileHandoffExecutor`."""
@@ -116,6 +131,9 @@ class HandoffResult:
     vk_kernel_ms: float
     vk_copyback_ms: float
     total_ms: float
+    completed_k: int = 0
+    total_k_steps: int = 1
+    zero_copy_uma: bool = False
 
     @property
     def output(self) -> Any:
@@ -595,13 +613,11 @@ def _cast_if_needed(dtype: str, expr: tirx.PrimExpr) -> tirx.PrimExpr:
     return expr if str(expr.dtype) == str(dtype) else tirx.Cast(dtype, expr)
 
 
-def _build_guarded_linear_tile_stmt(
-    parsed: _ParsedKernelAST,
+def _make_grid_coord_binds(
+    axes: list[_GridAxis],
     pid_var: tirx.Var,
-    total_tiles: int,
-) -> tirx.Stmt:
-    """Substitute grid axes from linear ``pid_var`` (row-major ``pid = (bz * Gy + by) * Gx + bx``) inside a bounds guard."""
-    axes = parsed.axes
+) -> tuple[list[tirx.Stmt], dict[tirx.Var, tirx.PrimExpr]]:
+    """Create fresh tile coordinate ``Bind`` statements and variable substitution map for linear ``pid_var``."""
     coord_binds: list[tirx.Stmt] = []
     vmap: dict[tirx.Var, tirx.PrimExpr] = {}
 
@@ -650,6 +666,16 @@ def _build_guarded_linear_tile_stmt(
     else:
         raise ValueError(f"Unsupported grid rank {len(axes)}")
 
+    return coord_binds, vmap
+
+
+def _build_guarded_linear_tile_stmt(
+    parsed: _ParsedKernelAST,
+    pid_var: tirx.Var,
+    total_tiles: int,
+) -> tirx.Stmt:
+    """Substitute grid axes from linear ``pid_var`` (row-major ``pid = (bz * Gy + by) * Gx + bx``) inside a bounds guard."""
+    coord_binds, vmap = _make_grid_coord_binds(parsed.axes, pid_var)
     substituted_body = tirx.stmt_functor.substitute(parsed.tile_body, vmap)
     guarded_inner = tirx.SeqStmt([*coord_binds, substituted_body])
     # Guard tile coordinates explicitly with an IfThenElse rather than T.assume so
@@ -858,8 +884,427 @@ def make_vulkan_offset_prim_func(func: tirx.PrimFunc) -> tirx.PrimFunc:
     )
 
 
+@dataclass
+class _ParsedReductionAST:
+    info: ReductionLoopInfo
+    acc_buf: tirx.Buffer
+    pre_clear_stmts: list[tirx.Stmt]
+    clear_stmt: tirx.Stmt
+    mid_stmts: list[tirx.Stmt]
+    k_for: tirx.For
+    epilogue_stmts: list[tirx.Stmt]
+
+
+def _is_zero_imm(expr: tirx.PrimExpr) -> bool:
+    if isinstance(expr, tirx.IntImm):
+        return int(expr.value) == 0
+    if isinstance(expr, tirx.FloatImm):
+        return float(expr.value) == 0.0
+    return False
+
+
+def _stmt_touches_buffer(stmt: tirx.Stmt, target_data: tirx.Var) -> tuple[bool, bool]:
+    """Return ``(reads, writes)`` indicating how ``stmt`` accesses ``target_data``."""
+    reads = False
+    writes = False
+
+    def _visit_node(node: Any) -> None:
+        nonlocal reads, writes
+        if isinstance(node, tirx.BufferStore):
+            if node.buffer.data.same_as(target_data):
+                writes = True
+        elif isinstance(node, tirx.Call) and hasattr(node.op, "name") and str(node.op.name) == "tl.region":
+            if len(node.args) >= 2 and isinstance(node.args[0], tirx.BufferLoad):
+                load = node.args[0]
+                if load.buffer.data.same_as(target_data) and isinstance(node.args[1], tirx.IntImm):
+                    mask = int(node.args[1].value)
+                    if mask in (1, 3):
+                        reads = True
+                    if mask in (2, 3):
+                        writes = True
+        elif isinstance(node, tirx.BufferLoad) and node.buffer.data.same_as(target_data):
+            reads = True
+
+    tirx.stmt_functor.post_order_visit(stmt, _visit_node)
+    return reads, writes
+
+
+def _stmt_depends_on_var(stmt: tirx.Stmt, var: tirx.Var) -> bool:
+    found = False
+
+    def _visit_node(node: Any) -> None:
+        nonlocal found
+        if isinstance(node, tirx.Var) and node.same_as(var):
+            found = True
+
+    tirx.stmt_functor.post_order_visit(stmt, _visit_node)
+    return found
+
+
+def _match_full_buffer_clear(stmt: tirx.Stmt, candidates: dict[Any, tirx.Buffer]) -> tirx.Buffer | None:
+    """Match ``T.clear(acc_buf)`` lowering (``Evaluate(tl.tileop.fill(tl.region(acc[0, ...], 2, *shape), 0))``)."""
+    if not isinstance(stmt, tirx.Evaluate) or not isinstance(stmt.value, tirx.Call):
+        return None
+    call = stmt.value
+    if not hasattr(call.op, "name") or str(call.op.name) != "tl.tileop.fill" or len(call.args) != 2:
+        return None
+    if not _is_zero_imm(call.args[1]):
+        return None
+    reg = call.args[0]
+    if not isinstance(reg, tirx.Call) or not hasattr(reg.op, "name") or str(reg.op.name) != "tl.region":
+        return None
+    if len(reg.args) < 2 or not isinstance(reg.args[0], tirx.BufferLoad):
+        return None
+    load = reg.args[0]
+    rw_mask = reg.args[1]
+    if not isinstance(rw_mask, tirx.IntImm) or int(rw_mask.value) != 2:
+        return None
+    buf = candidates.get(load.buffer.data)
+    if buf is None or len(load.indices) != len(buf.shape) or len(reg.args) != 2 + len(buf.shape):
+        return None
+    if not all(_is_const_zero(idx) for idx in load.indices):
+        return None
+    for ext, dim in zip(reg.args[2:], buf.shape):
+        if not isinstance(ext, tirx.IntImm) or not isinstance(dim, tirx.IntImm) or int(ext.value) != int(dim.value):
+            return None
+    return buf
+
+
+def _parse_reduction_ast(parsed: _ParsedKernelAST) -> _ParsedReductionAST | None:
+    """Locate ``T.clear(acc) -> serial K-loop -> epilogue`` inside ``parsed.tile_body``, or return ``None``."""
+    if parsed.tile_realize is None or not isinstance(parsed.tile_body, tirx.SeqStmt):
+        return None
+
+    candidates: dict[Any, tirx.Buffer] = {}
+    for buf in parsed.tile_realize.block.alloc_buffers:
+        if buf.scope() in ("local.fragment", "local"):
+            candidates[buf.data] = buf
+    if not candidates:
+        return None
+
+    stmts = list(parsed.tile_body.seq)
+    for clear_idx, stmt in enumerate(stmts):
+        acc_buf = _match_full_buffer_clear(stmt, candidates)
+        if acc_buf is None:
+            continue
+
+        k_loop_idx: int | None = None
+        mid_mutated = False
+        for idx in range(clear_idx + 1, len(stmts)):
+            cand = stmts[idx]
+            if (
+                isinstance(cand, tirx.For)
+                and cand.kind == tirx.ForKind.SERIAL
+                and _is_const_zero(cand.min)
+                and isinstance(cand.extent, tirx.IntImm)
+                and int(cand.extent.value) > 1
+            ):
+                _reads, writes = _stmt_touches_buffer(cand.body, acc_buf.data)
+                if writes:
+                    k_loop_idx = idx
+                    break
+            _mid_reads, mid_writes = _stmt_touches_buffer(cand, acc_buf.data)
+            if mid_writes:
+                mid_mutated = True
+                break
+
+        if mid_mutated or k_loop_idx is None:
+            continue
+
+        k_for = stmts[k_loop_idx]
+        assert isinstance(k_for, tirx.For)
+        epilogue_stmts = stmts[k_loop_idx + 1 :]
+        if not epilogue_stmts:
+            continue
+
+        epilogue_reads_acc = any(_stmt_touches_buffer(ep, acc_buf.data)[0] for ep in epilogue_stmts)
+        epilogue_uses_k = any(_stmt_depends_on_var(ep, k_for.loop_var) for ep in epilogue_stmts)
+        if not epilogue_reads_acc or epilogue_uses_k:
+            continue
+
+        acc_shape = _to_int_shape(acc_buf.shape)
+        acc_dtype = str(acc_buf.dtype)
+        acc_elems = 1
+        for dim in acc_shape:
+            acc_elems *= dim
+        acc_bytes = acc_elems * _dtype_itemsize(acc_dtype)
+        info = ReductionLoopInfo(
+            loop_var_name=str(k_for.loop_var.name),
+            num_k_steps=int(k_for.extent.value),
+            acc_name=str(acc_buf.name),
+            acc_shape=acc_shape,
+            acc_dtype=acc_dtype,
+            acc_bytes=acc_bytes,
+        )
+        return _ParsedReductionAST(
+            info=info,
+            acc_buf=acc_buf,
+            pre_clear_stmts=stmts[:clear_idx],
+            clear_stmt=stmt,
+            mid_stmts=stmts[clear_idx + 1 : k_loop_idx],
+            k_for=k_for,
+            epilogue_stmts=epilogue_stmts,
+        )
+
+    return None
+
+
+def inspect_reduction_loop(func: tirx.PrimFunc) -> ReductionLoopInfo | None:
+    """Inspect a ``T.Kernel`` PrimFunc for an interruptible serial K-reduction loop."""
+    parsed = _unwrap_kernel_ast(func)
+    red = _parse_reduction_ast(parsed)
+    return red.info if red is not None else None
+
+
+def _sub_stmt_list(stmts: Sequence[tirx.Stmt], vmap: dict[tirx.Var, tirx.PrimExpr]) -> list[tirx.Stmt]:
+    return [tirx.stmt_functor.substitute(s, vmap) for s in stmts]
+
+
+def make_cpu_kloop_preemptible_prim_func(func: tirx.PrimFunc) -> tirx.PrimFunc:
+    """Transform a reduction PrimFunc into a CPU PrimFunc preemptible mid-tile along K.
+
+    Appends ``(partial_acc, tile_start, tile_end, k_split_tile, k_split_step, preempt_flag,
+    completed_tile, completed_k)``. If preempted or stopped at ``k_split_step < Kt``, the
+    active accumulator fragment is checkpointed into ``partial_acc`` for GPU continuation.
+    """
+    parsed = _unwrap_kernel_ast(func)
+    red = _parse_reduction_ast(parsed)
+    if red is None:
+        raise ValueError("PrimFunc does not have an identifiable T.clear -> serial K-loop -> epilogue structure")
+
+    total_tiles = 1
+    for ax in parsed.axes:
+        total_tiles *= ax.extent
+    num_k = red.info.num_k_steps
+
+    partial_acc_handle = tirx.Var("partial_acc_handle", "handle")
+    tile_start = tirx.Var("tile_start", "int32")
+    tile_end = tirx.Var("tile_end", "int32")
+    k_split_tile = tirx.Var("k_split_tile", "int32")
+    k_split_step = tirx.Var("k_split_step", "int32")
+    preempt_flag_handle = tirx.Var("preempt_flag_handle", "handle")
+    completed_tile_handle = tirx.Var("completed_tile_handle", "handle")
+    completed_k_handle = tirx.Var("completed_k_handle", "handle")
+
+    partial_acc_buf = tirx.decl_buffer(red.info.acc_shape, red.info.acc_dtype, name="partial_acc")
+    preempt_flag_buf = tirx.decl_buffer((1,), "int32", name="preempt_flag")
+    completed_tile_buf = tirx.decl_buffer((1,), "int32", name="completed_tile")
+    completed_k_buf = tirx.decl_buffer((1,), "int32", name="completed_k")
+
+    cur_tile_buf = tirx.decl_buffer((1,), "int32", name="cur_tile", scope="local")
+    cur_k_buf = tirx.decl_buffer((1,), "int32", name="cur_k", scope="local")
+    stop_loop_buf = tirx.decl_buffer((1,), "int32", name="stop_loop", scope="local")
+
+    zero = tirx.IntImm("int32", 0)
+    one = tirx.IntImm("int32", 1)
+    kt_imm = tirx.IntImm("int32", num_k)
+    gt_imm = tirx.IntImm("int32", total_tiles)
+
+    pid_var = tirx.Var("pid", "int32")
+    coord_binds, grid_vmap = _make_grid_coord_binds(parsed.axes, pid_var)
+
+    max_k_var = tirx.Var("max_k", "int32")
+    ko_var = tirx.Var("ko_tile", red.k_for.loop_var.dtype)
+    k_vmap = {**grid_vmap, red.k_for.loop_var: _cast_if_needed(red.k_for.loop_var.dtype, ko_var)}
+    k_body_sub = tirx.stmt_functor.substitute(red.k_for.body, k_vmap)
+    guarded_k_body = tirx.IfThenElse(
+        tirx.And(tirx.And(pid_var >= zero, pid_var < gt_imm), tirx.And(ko_var >= zero, ko_var < kt_imm)),
+        k_body_sub,
+        None,
+    )
+    k_while_body = tirx.SeqStmt(
+        [
+            tirx.Bind(ko_var, tirx.BufferLoad(cur_k_buf, [zero])),
+            guarded_k_body,
+            tirx.BufferStore(cur_k_buf, ko_var + one, [zero]),
+        ]
+    )
+    k_while = tirx.While(
+        tirx.And(tirx.BufferLoad(cur_k_buf, [zero]) < max_k_var, tirx.BufferLoad(preempt_flag_buf, [zero]) == zero),
+        k_while_body,
+    )
+
+    done_k_var = tirx.Var("done_k", "int32")
+    save_partial_stmt = tirx.Evaluate(_tl_copy(red.acc_buf, partial_acc_buf))
+    finish_tile_branch = tirx.SeqStmt(
+        [
+            *_sub_stmt_list(red.epilogue_stmts, grid_vmap),
+            tirx.BufferStore(completed_tile_buf, pid_var + one, [zero]),
+            tirx.BufferStore(completed_k_buf, zero, [zero]),
+            tirx.BufferStore(cur_tile_buf, pid_var + one, [zero]),
+        ]
+    )
+    preempt_tile_branch = tirx.SeqStmt(
+        [
+            tirx.IfThenElse(done_k_var > zero, save_partial_stmt, None),
+            tirx.BufferStore(completed_tile_buf, pid_var, [zero]),
+            tirx.BufferStore(completed_k_buf, done_k_var, [zero]),
+            tirx.BufferStore(stop_loop_buf, one, [zero]),
+        ]
+    )
+    post_k_stmt = tirx.SeqStmt(
+        [
+            tirx.Bind(done_k_var, tirx.BufferLoad(cur_k_buf, [zero])),
+            tirx.IfThenElse(done_k_var == kt_imm, finish_tile_branch, preempt_tile_branch),
+        ]
+    )
+
+    active_tile_stmt = tirx.SeqStmt(
+        [
+            *coord_binds,
+            *_sub_stmt_list(red.pre_clear_stmts, grid_vmap),
+            tirx.stmt_functor.substitute(red.clear_stmt, grid_vmap),
+            *_sub_stmt_list(red.mid_stmts, grid_vmap),
+            tirx.BufferStore(cur_k_buf, zero, [zero]),
+            tirx.Bind(max_k_var, tirx.Select(pid_var == k_split_tile, k_split_step, kt_imm)),
+            k_while,
+            post_k_stmt,
+        ]
+    )
+    guarded_tile = tirx.IfThenElse(
+        tirx.And(pid_var >= zero, pid_var < gt_imm),
+        active_tile_stmt,
+        tirx.BufferStore(cur_tile_buf, pid_var + one, [zero]),
+    )
+
+    outer_while_body = tirx.SeqStmt([tirx.Bind(pid_var, tirx.BufferLoad(cur_tile_buf, [zero])), guarded_tile])
+    outer_while_cond = tirx.And(
+        tirx.And(tirx.BufferLoad(cur_tile_buf, [zero]) < tile_end, tirx.BufferLoad(stop_loop_buf, [zero]) == zero),
+        tirx.BufferLoad(preempt_flag_buf, [zero]) == zero,
+    )
+    outer_while = tirx.While(outer_while_cond, outer_while_body)
+
+    loop_block = tirx.SeqStmt(
+        [
+            tirx.BufferStore(completed_tile_buf, tile_start, [zero]),
+            tirx.BufferStore(completed_k_buf, zero, [zero]),
+            tirx.BufferStore(cur_tile_buf, tile_start, [zero]),
+            tirx.BufferStore(stop_loop_buf, zero, [zero]),
+            outer_while,
+        ]
+    )
+    vol_stmt: tirx.Stmt = tirx.AttrStmt(completed_k_buf.data, "volatile_scope", one, loop_block)
+    vol_stmt = tirx.AttrStmt(completed_tile_buf.data, "volatile_scope", one, vol_stmt)
+    vol_stmt = tirx.AttrStmt(preempt_flag_buf.data, "volatile_scope", one, vol_stmt)
+
+    new_params = list(func.params) + [
+        partial_acc_handle,
+        tile_start,
+        tile_end,
+        k_split_tile,
+        k_split_step,
+        preempt_flag_handle,
+        completed_tile_handle,
+        completed_k_handle,
+    ]
+    new_buffer_map = dict(func.buffer_map)
+    new_buffer_map[partial_acc_handle] = partial_acc_buf
+    new_buffer_map[preempt_flag_handle] = preempt_flag_buf
+    new_buffer_map[completed_tile_handle] = completed_tile_buf
+    new_buffer_map[completed_k_handle] = completed_k_buf
+
+    launch_bx = tirx.Var("cpu_launch_bx", "int32")
+    return _rebuild_prim_func(
+        orig_func=func,
+        parsed=parsed,
+        new_params=new_params,
+        new_buffer_map=new_buffer_map,
+        outer_var=launch_bx,
+        outer_extent=one,
+        new_tile_body=vol_stmt,
+        extra_alloc_buffers=[cur_tile_buf, cur_k_buf, stop_loop_buf],
+        symbol_suffix="_cpu_kloop_preemptible",
+    )
+
+
+def make_vulkan_kloop_offset_prim_func(func: tirx.PrimFunc) -> tirx.PrimFunc:
+    """Transform a reduction PrimFunc into a Vulkan PrimFunc resumable from ``(tile_offset, k_start)``.
+
+    Appends ``(partial_acc, tile_offset, remaining_tiles, k_start)``. For ``blockIdx.x == 0``
+    when ``k_start > 0``, loads the partial accumulator fragment from ``partial_acc`` and resumes
+    the reduction from step ``k_start`` instead of clearing to zero.
+    """
+    parsed = _unwrap_kernel_ast(func)
+    red = _parse_reduction_ast(parsed)
+    if red is None:
+        raise ValueError("PrimFunc does not have an identifiable T.clear -> serial K-loop -> epilogue structure")
+
+    total_tiles = 1
+    for ax in parsed.axes:
+        total_tiles *= ax.extent
+    num_k = red.info.num_k_steps
+
+    partial_acc_handle = tirx.Var("partial_acc_handle", "handle")
+    tile_offset = tirx.Var("tile_offset", "int32")
+    remaining_tiles = tirx.Var("remaining_tiles", "int32")
+    k_start = tirx.Var("k_start", "int32")
+
+    partial_acc_buf = tirx.decl_buffer(red.info.acc_shape, red.info.acc_dtype, name="partial_acc")
+
+    block_pid = tirx.Var("vk_block_pid", "int32")
+    pid_var = tirx.Var("pid", "int32")
+    zero = tirx.IntImm("int32", 0)
+    kt_imm = tirx.IntImm("int32", num_k)
+    gt_imm = tirx.IntImm("int32", total_tiles)
+
+    coord_binds, grid_vmap = _make_grid_coord_binds(parsed.axes, pid_var)
+    load_partial_stmt = tirx.Evaluate(_tl_copy(partial_acc_buf, red.acc_buf))
+    init_acc_stmt = tirx.IfThenElse(
+        tirx.And(block_pid == zero, k_start > zero),
+        load_partial_stmt,
+        tirx.stmt_functor.substitute(red.clear_stmt, grid_vmap),
+    )
+
+    k0_var = tirx.Var("k0_start", "int32")
+    ko_rel_var = tirx.Var("ko_rel", "int32")
+    ko_var = tirx.Var("ko_tile", red.k_for.loop_var.dtype)
+    k_vmap = {**grid_vmap, red.k_for.loop_var: _cast_if_needed(red.k_for.loop_var.dtype, ko_var)}
+    k_body_sub = tirx.stmt_functor.substitute(red.k_for.body, k_vmap)
+    k_for_body = tirx.SeqStmt(
+        [
+            tirx.Bind(ko_var, k0_var + ko_rel_var),
+            tirx.IfThenElse(tirx.And(ko_var >= zero, ko_var < kt_imm), k_body_sub, None),
+        ]
+    )
+    k_for = tirx.For(ko_rel_var, zero, kt_imm - k0_var, tirx.ForKind.SERIAL, k_for_body)
+
+    active_tile_stmt = tirx.SeqStmt(
+        [
+            *coord_binds,
+            *_sub_stmt_list(red.pre_clear_stmts, grid_vmap),
+            init_acc_stmt,
+            *_sub_stmt_list(red.mid_stmts, grid_vmap),
+            tirx.Bind(k0_var, tirx.Select(block_pid == zero, k_start, zero)),
+            k_for,
+            *_sub_stmt_list(red.epilogue_stmts, grid_vmap),
+        ]
+    )
+    guarded_tile = tirx.IfThenElse(
+        tirx.And(pid_var >= zero, pid_var < gt_imm),
+        active_tile_stmt,
+        None,
+    )
+    tile_body = tirx.SeqStmt([tirx.Bind(pid_var, block_pid + tile_offset), guarded_tile])
+
+    new_params = list(func.params) + [partial_acc_handle, tile_offset, remaining_tiles, k_start]
+    new_buffer_map = dict(func.buffer_map)
+    new_buffer_map[partial_acc_handle] = partial_acc_buf
+
+    return _rebuild_prim_func(
+        orig_func=func,
+        parsed=parsed,
+        new_params=new_params,
+        new_buffer_map=new_buffer_map,
+        outer_var=block_pid,
+        outer_extent=remaining_tiles,
+        new_tile_body=tile_body,
+        extra_alloc_buffers=[],
+        symbol_suffix="_vulkan_kloop_offset",
+    )
+
+
 class PreemptiveTileHandoffExecutor:
-    """Runtime orchestrator that starts on CPU and hands off remaining tiles to Vulkan."""
+    """Runtime orchestrator that starts on CPU and hands off remaining tiles (and K-steps) to Vulkan."""
 
     def __init__(
         self,
@@ -868,6 +1313,8 @@ class PreemptiveTileHandoffExecutor:
         cpu_kernel: JITKernel,
         vulkan_kernel: JITKernel,
         vulkan_device_id: int = 0,
+        reduction_info: ReductionLoopInfo | None = None,
+        kloop_enabled: bool = False,
     ) -> None:
         self.orig_func = orig_func
         self.grid_info = grid_info
@@ -875,6 +1322,10 @@ class PreemptiveTileHandoffExecutor:
         self.vulkan_kernel = vulkan_kernel
         self.vulkan_device_id = vulkan_device_id
         self.vulkan_device = tvm.vulkan(vulkan_device_id)
+        self.reduction_info = reduction_info
+        self.kloop_enabled = bool(kloop_enabled)
+        if self.kloop_enabled and self.reduction_info is None:
+            raise ValueError("kloop_enabled=True requires a non-None reduction_info")
 
         self._orig_params: list[KernelParam] = extrac_params(orig_func)
         self._out_idx_set: set[int] = set(grid_info.out_indices)
@@ -882,6 +1333,12 @@ class PreemptiveTileHandoffExecutor:
         self._vk_tensors: dict[int, Any] = {}
         self._band_staging: dict[tuple[tuple[int, ...], str], Any] = {}
         self._prestaged: bool = False
+        self._partial_acc_cpu: Any = None
+        self._partial_acc_vk: Any = None
+        self._uma_pairs: dict[int, UMABufferPair] = {}
+        self._uma_full_args: list[Any] | None = None
+        self._partial_acc_uma: UMABufferPair | None = None
+        self._uma_prepared: bool = False
 
     def _unpack_call_args(self, args: tuple[Any, ...]) -> tuple[list[Any], list[Any]]:
         """Accept either full params ``(inputs + outputs)`` or input-only arguments."""
@@ -932,10 +1389,28 @@ class PreemptiveTileHandoffExecutor:
                 continue
             self._vk_tensors[idx] = tvm.runtime.empty(shape, dtype, self.vulkan_device)
 
+    def _ensure_partial_acc_staging(self) -> None:
+        """Allocate persistent host + Vulkan partial-accumulator scratchpad for K-loop staging handoff."""
+        import torch
+
+        if not self.kloop_enabled:
+            return
+        assert self.reduction_info is not None
+        if self._partial_acc_cpu is None:
+            torch_dtype = getattr(torch, self.reduction_info.acc_dtype)
+            self._partial_acc_cpu = torch.empty(self.reduction_info.acc_shape, dtype=torch_dtype, device="cpu")
+        if self._partial_acc_vk is None:
+            self._partial_acc_vk = tvm.runtime.empty(
+                self.reduction_info.acc_shape,
+                self.reduction_info.acc_dtype,
+                self.vulkan_device,
+            )
+
     def _upload_inputs_to_vulkan(self, full_args: Sequence[Any]) -> float:
         """Upload all non-output tensor arguments from host memory to Vulkan device buffers."""
         t0 = time.perf_counter()
         self._ensure_vk_tensors(full_args)
+        self._ensure_partial_acc_staging()
         for idx, kparam in enumerate(self._orig_params):
             if kparam.is_scalar() or idx in self._out_idx_set:
                 continue
@@ -958,6 +1433,45 @@ class PreemptiveTileHandoffExecutor:
         upload_ms = self._upload_inputs_to_vulkan(full_args)
         self._prestaged = True
         return upload_ms
+
+    def prepare_uma(self, *args: Any) -> list[Any]:
+        """Allocate zero-copy Vulkan UMA shared buffers and populate input tensors.
+
+        Returns the full list of CPU-mapped ``torch.Tensor`` (and scalar) arguments backed
+        directly by shared physical memory so subsequent ``executor.run(*uma_args, use_uma=True)``
+        calls run with zero upload or copyback DMA.
+        """
+        if not self.vulkan_device.exist:
+            raise RuntimeError(f"Vulkan device {self.vulkan_device_id} is not available for UMA allocation")
+        full_args, _ = self._unpack_call_args(args)
+        uma_full_args: list[Any] = [None] * len(self._orig_params)
+
+        for idx, kparam in enumerate(self._orig_params):
+            if kparam.is_scalar():
+                uma_full_args[idx] = full_args[idx]
+                continue
+            buf = self.orig_func.buffer_map[self.orig_func.params[idx]]
+            shape = _to_int_shape(buf.shape)
+            dtype = str(buf.dtype)
+            pair = self._uma_pairs.get(idx)
+            if pair is None or pair.shape != shape or pair.dtype != dtype:
+                pair = alloc_uma_tensor_pair(shape, dtype, device_id=self.vulkan_device_id)
+                self._uma_pairs[idx] = pair
+            if idx not in self._out_idx_set and pair.cpu_tensor.data_ptr() != full_args[idx].data_ptr():
+                pair.cpu_tensor.copy_(full_args[idx])
+            uma_full_args[idx] = pair.cpu_tensor
+
+        if self.kloop_enabled and self._partial_acc_uma is None:
+            assert self.reduction_info is not None
+            self._partial_acc_uma = alloc_uma_tensor_pair(
+                self.reduction_info.acc_shape,
+                self.reduction_info.acc_dtype,
+                device_id=self.vulkan_device_id,
+            )
+
+        self._uma_full_args = uma_full_args
+        self._uma_prepared = True
+        return list(uma_full_args)
 
     def _get_band_staging(self, shape: tuple[int, int], torch_dtype: Any) -> Any:
         import torch
@@ -1061,25 +1575,79 @@ class PreemptiveTileHandoffExecutor:
                 tail_bytes,
             )
 
+    def _resolve_kloop_schedule(
+        self,
+        total_tiles: int,
+        tile_split: int | None,
+        k_split: int | None,
+    ) -> tuple[int, int, int]:
+        """Resolve ``(cpu_tile_end, k_split_tile, k_split_step)`` for K-loop handoff."""
+        assert self.reduction_info is not None
+        num_k = self.reduction_info.num_k_steps
+        if k_split is None:
+            return (total_tiles if tile_split is None else int(tile_split)), -1, num_k
+
+        k_val = int(k_split)
+        if k_val < 0 or k_val > num_k:
+            raise ValueError(f"k_split must be in [0, {num_k}], got {k_split}")
+
+        split_tile = 0 if tile_split is None else int(tile_split)
+        if k_val == 0:
+            return split_tile, -1, num_k
+        if k_val == num_k:
+            return min(total_tiles, split_tile + 1), -1, num_k
+        if split_tile >= total_tiles:
+            raise ValueError(f"k_split={k_val} requires tile_split < {total_tiles}, got tile_split={split_tile}")
+        return split_tile + 1, split_tile, k_val
+
+    def _prepare_uma_run_args(self, args: tuple[Any, ...]) -> tuple[list[Any], list[Any], list[tuple[int, Any]]]:
+        """Resolve UMA full arguments; only external non-UMA output buffers trigger host copyback."""
+        if not args:
+            if not self._uma_prepared or self._uma_full_args is None:
+                raise RuntimeError("use_uma=True with no positional args requires calling prepare_uma(...) first")
+            full_args = list(self._uma_full_args)
+            outputs = [full_args[idx] for idx in self.grid_info.out_indices]
+            return full_args, outputs, []
+
+        caller_args, caller_outputs = self._unpack_call_args(args)
+        uma_full_args = self.prepare_uma(*caller_args)
+        external_outputs: list[tuple[int, Any]] = []
+        for idx in self.grid_info.out_indices:
+            if caller_args[idx].data_ptr() != uma_full_args[idx].data_ptr():
+                external_outputs.append((idx, caller_args[idx]))
+        outputs = caller_outputs if external_outputs else [uma_full_args[idx] for idx in self.grid_info.out_indices]
+        return uma_full_args, outputs, external_outputs
+
     def run(
         self,
         *args: Any,
         tile_split: int | None = None,
+        k_split: int | None = None,
         preempt_after_ms: float | None = None,
         preempt_flag: Any = None,
         use_prestaged: bool = False,
+        use_uma: bool = False,
     ) -> HandoffResult:
-        """Execute tiles ``[0, ...)`` on CPU until preempted or ``tile_split``, then finish ``[k, G)`` on Vulkan."""
+        """Execute tiles ``[0, ...)`` on CPU until preempted or split, then finish remaining work on Vulkan."""
         import torch
 
         t_total0 = time.perf_counter()
-        full_args, outputs = self._unpack_call_args(args)
         total_tiles = self.grid_info.total_tiles
 
+        if use_uma and use_prestaged:
+            raise ValueError("use_uma and use_prestaged are mutually exclusive")
+        if k_split is not None and not self.kloop_enabled:
+            raise ValueError("k_split requires enable_kloop_handoff=True during compile_preemptive_tile_handoff")
         if tile_split is not None and (tile_split < 0 or tile_split > total_tiles):
             raise ValueError(f"tile_split must be in [0, {total_tiles}], got {tile_split}")
         if use_prestaged and not self._prestaged:
             raise RuntimeError("use_prestaged=True requires calling executor.prestage(...) first")
+
+        external_outputs: list[tuple[int, Any]] = []
+        if use_uma:
+            full_args, outputs, external_outputs = self._prepare_uma_run_args(args)
+        else:
+            full_args, outputs = self._unpack_call_args(args)
 
         if preempt_flag is not None:
             if not isinstance(preempt_flag, torch.Tensor) or preempt_flag.dtype != torch.int32 or preempt_flag.numel() < 1:
@@ -1091,7 +1659,18 @@ class PreemptiveTileHandoffExecutor:
             flag_tensor = torch.zeros((1,), dtype=torch.int32, device="cpu")
 
         completed_tensor = torch.zeros((1,), dtype=torch.int32, device="cpu")
-        cpu_tile_end = total_tiles if tile_split is None else int(tile_split)
+        if self.kloop_enabled:
+            completed_k_tensor = torch.zeros((1,), dtype=torch.int32, device="cpu")
+            cpu_tile_end, k_split_tile, k_split_step = self._resolve_kloop_schedule(total_tiles, tile_split, k_split)
+            if use_uma:
+                assert self._partial_acc_uma is not None
+                partial_acc_cpu = self._partial_acc_uma.cpu_tensor
+            else:
+                self._ensure_partial_acc_staging()
+                partial_acc_cpu = self._partial_acc_cpu
+        else:
+            completed_k_tensor = None
+            cpu_tile_end = total_tiles if tile_split is None else int(tile_split)
 
         timer: threading.Timer | None = None
 
@@ -1099,7 +1678,6 @@ class PreemptiveTileHandoffExecutor:
             flag_tensor[0] = 1
 
         t_cpu0 = time.perf_counter()
-        preempted = False
         if cpu_tile_end > 0:
             if preempt_after_ms is not None and preempt_after_ms <= 0:
                 flag_tensor[0] = 1
@@ -1109,7 +1687,20 @@ class PreemptiveTileHandoffExecutor:
                 timer.start()
             try:
                 if int(flag_tensor[0].item()) == 0:
-                    self.cpu_kernel(*full_args, 0, cpu_tile_end, flag_tensor, completed_tensor)
+                    if self.kloop_enabled:
+                        self.cpu_kernel(
+                            *full_args,
+                            partial_acc_cpu,
+                            0,
+                            cpu_tile_end,
+                            k_split_tile,
+                            k_split_step,
+                            flag_tensor,
+                            completed_tensor,
+                            completed_k_tensor,
+                        )
+                    else:
+                        self.cpu_kernel(*full_args, 0, cpu_tile_end, flag_tensor, completed_tensor)
             finally:
                 if timer is not None:
                     timer.cancel()
@@ -1117,8 +1708,10 @@ class PreemptiveTileHandoffExecutor:
         cpu_ms = (t_cpu1 - t_cpu0) * 1000.0
 
         cpu_tiles = int(completed_tensor[0].item())
+        completed_k = int(completed_k_tensor[0].item()) if completed_k_tensor is not None else 0
+        total_k_steps = self.reduction_info.num_k_steps if self.kloop_enabled else 1
         gpu_tiles = max(0, total_tiles - cpu_tiles)
-        preempted = cpu_tiles < total_tiles
+        preempted = cpu_tiles < total_tiles or completed_k > 0
 
         vk_upload_ms = 0.0
         vk_kernel_ms = 0.0
@@ -1128,36 +1721,65 @@ class PreemptiveTileHandoffExecutor:
             if not self.vulkan_device.exist:
                 raise RuntimeError(f"Vulkan device {self.vulkan_device_id} is not available for handoff of {gpu_tiles} remaining tiles")
 
-            if not use_prestaged:
-                vk_upload_ms = self._upload_inputs_to_vulkan(full_args)
-            else:
-                self._ensure_vk_tensors(full_args)
-
-            vk_call_args: list[Any] = []
-            for idx, kparam in enumerate(self._orig_params):
-                if kparam.is_scalar():
-                    vk_call_args.append(full_args[idx])
+            if use_uma:
+                vk_call_args = [
+                    full_args[idx] if kparam.is_scalar() else self._uma_pairs[idx].vk_tensor for idx, kparam in enumerate(self._orig_params)
+                ]
+                t_vk0 = time.perf_counter()
+                if self.kloop_enabled:
+                    assert self._partial_acc_uma is not None
+                    self.vulkan_kernel(*vk_call_args, self._partial_acc_uma.vk_tensor, cpu_tiles, gpu_tiles, completed_k)
                 else:
-                    vk_call_args.append(self._vk_tensors[idx])
+                    self.vulkan_kernel(*vk_call_args, cpu_tiles, gpu_tiles)
+                sync_vulkan_uma(self.vulkan_device_id)
+                t_vk1 = time.perf_counter()
+                vk_kernel_ms = (t_vk1 - t_vk0) * 1000.0
+            else:
+                if not use_prestaged:
+                    vk_upload_ms = self._upload_inputs_to_vulkan(full_args)
+                else:
+                    self._ensure_vk_tensors(full_args)
+                    self._ensure_partial_acc_staging()
 
-            t_vk0 = time.perf_counter()
-            self.vulkan_kernel(*vk_call_args, cpu_tiles, gpu_tiles)
-            self.vulkan_device.sync()
-            t_vk1 = time.perf_counter()
-            vk_kernel_ms = (t_vk1 - t_vk0) * 1000.0
+                if self.kloop_enabled and completed_k > 0:
+                    assert self.reduction_info is not None
+                    t_up0 = time.perf_counter()
+                    tvm.runtime._ffi_api.TVMTensorCopyFromBytes(
+                        self._partial_acc_vk,
+                        ctypes.c_void_p(self._partial_acc_cpu.data_ptr()),
+                        self.reduction_info.acc_bytes,
+                    )
+                    self.vulkan_device.sync()
+                    vk_upload_ms += (time.perf_counter() - t_up0) * 1000.0
 
-            t_cb0 = time.perf_counter()
-            for spec in self.grid_info.output_specs:
-                self._copyback_output_tail(
-                    spec=spec,
-                    cpu_tensor=full_args[spec.param_idx],
-                    vk_tensor=self._vk_tensors[spec.param_idx],
-                    k=cpu_tiles,
-                    total_tiles=total_tiles,
-                )
-            self.vulkan_device.sync()
-            t_cb1 = time.perf_counter()
-            vk_copyback_ms = (t_cb1 - t_cb0) * 1000.0
+                vk_call_args = [
+                    full_args[idx] if kparam.is_scalar() else self._vk_tensors[idx] for idx, kparam in enumerate(self._orig_params)
+                ]
+
+                t_vk0 = time.perf_counter()
+                if self.kloop_enabled:
+                    self.vulkan_kernel(*vk_call_args, self._partial_acc_vk, cpu_tiles, gpu_tiles, completed_k)
+                else:
+                    self.vulkan_kernel(*vk_call_args, cpu_tiles, gpu_tiles)
+                self.vulkan_device.sync()
+                t_vk1 = time.perf_counter()
+                vk_kernel_ms = (t_vk1 - t_vk0) * 1000.0
+
+                t_cb0 = time.perf_counter()
+                for spec in self.grid_info.output_specs:
+                    self._copyback_output_tail(
+                        spec=spec,
+                        cpu_tensor=full_args[spec.param_idx],
+                        vk_tensor=self._vk_tensors[spec.param_idx],
+                        k=cpu_tiles,
+                        total_tiles=total_tiles,
+                    )
+                self.vulkan_device.sync()
+                t_cb1 = time.perf_counter()
+                vk_copyback_ms = (t_cb1 - t_cb0) * 1000.0
+
+        for idx, ext_out in external_outputs:
+            ext_out.copy_(full_args[idx])
 
         total_ms = (time.perf_counter() - t_total0) * 1000.0
         return HandoffResult(
@@ -1171,6 +1793,9 @@ class PreemptiveTileHandoffExecutor:
             vk_kernel_ms=vk_kernel_ms,
             vk_copyback_ms=vk_copyback_ms,
             total_ms=total_ms,
+            completed_k=completed_k,
+            total_k_steps=total_k_steps,
+            zero_copy_uma=bool(use_uma),
         )
 
 
@@ -1183,11 +1808,27 @@ def compile_preemptive_tile_handoff(
     vulkan_target: TargetLike = "vulkan",
     vulkan_pass_configs: dict[str, Any] | None = None,
     vulkan_device_id: int = 0,
+    enable_kloop_handoff: bool | Literal["auto"] = False,
 ) -> PreemptiveTileHandoffExecutor:
     """Compile a single-source ``T.Kernel`` PrimFunc into a preemptible CPU + Vulkan handoff executor."""
     grid_info = inspect_kernel_grid(func, out_idx=out_idx)
-    cpu_func = make_cpu_preemptible_prim_func(func)
-    vk_func = make_vulkan_offset_prim_func(func)
+    reduction_info = inspect_reduction_loop(func)
+
+    if enable_kloop_handoff == "auto":
+        use_kloop = reduction_info is not None and grid_info.total_tiles <= 64
+    elif isinstance(enable_kloop_handoff, bool):
+        use_kloop = enable_kloop_handoff
+    else:
+        raise ValueError(f"enable_kloop_handoff must be bool or 'auto', got {enable_kloop_handoff!r}")
+
+    if use_kloop:
+        if reduction_info is None:
+            raise ValueError("enable_kloop_handoff=True requested, but no interruptible K-reduction loop was found")
+        cpu_func = make_cpu_kloop_preemptible_prim_func(func)
+        vk_func = make_vulkan_kloop_offset_prim_func(func)
+    else:
+        cpu_func = make_cpu_preemptible_prim_func(func)
+        vk_func = make_vulkan_offset_prim_func(func)
 
     cpu_kernel = tilelang.compile(
         cpu_func,
@@ -1209,4 +1850,6 @@ def compile_preemptive_tile_handoff(
         cpu_kernel=cpu_kernel,
         vulkan_kernel=vk_kernel,
         vulkan_device_id=vulkan_device_id,
+        reduction_info=reduction_info,
+        kloop_enabled=use_kloop,
     )

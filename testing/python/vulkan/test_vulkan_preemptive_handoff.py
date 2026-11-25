@@ -12,10 +12,16 @@ import tilelang
 from tilelang import tvm
 from tilelang.backend.target import determine_target
 from tilelang.handoff import (
+    alloc_uma_tensor_pair,
     compile_preemptive_tile_handoff,
     inspect_kernel_grid,
+    inspect_reduction_loop,
+    make_cpu_kloop_preemptible_prim_func,
     make_cpu_preemptible_prim_func,
+    make_vulkan_kloop_offset_prim_func,
     make_vulkan_offset_prim_func,
+    query_vulkan_uma_support,
+    sync_vulkan_uma,
 )
 import tilelang.language as T
 import tilelang.testing
@@ -273,6 +279,145 @@ def test_live_async_thread_preemption():
     assert ext_res.cpu_tiles + ext_res.gpu_tiles == ext_res.total_tiles
     assert ext_res.preempted is True
     torch.testing.assert_close(ext_res.output.float(), ref.float(), rtol=1e-2, atol=2e-2)
+
+
+@requires_vulkan_codegen
+def test_kloop_handoff_ir_and_spirv_codegen():
+    gemm = _make_gemm_kernel(64, 256, 1024, block_M=64, block_N=64, block_K=32, dtype="float16", accum_dtype="float32")
+    red_info = inspect_reduction_loop(gemm)
+    assert red_info is not None
+    assert red_info.num_k_steps == 32
+    assert red_info.acc_shape == (64, 64)
+    assert red_info.acc_dtype == "float32"
+    assert red_info.acc_bytes == 64 * 64 * 4
+
+    vadd = _make_vadd_1d_kernel(256, block_N=64, threads=64)
+    assert inspect_reduction_loop(vadd) is None
+
+    cpu_kloop_func = make_cpu_kloop_preemptible_prim_func(gemm)
+    cpu_kernel = tilelang.compile(cpu_kloop_func, out_idx=None, target="c", execution_backend="cython")
+    cpu_src = cpu_kernel.get_kernel_source()
+    assert "while (1)" in cpu_src
+    assert "(volatile int32_t*)preempt_flag" in cpu_src
+    assert "(volatile int32_t*)completed_tile" in cpu_src
+    assert "(volatile int32_t*)completed_k" in cpu_src
+
+    adreno_target = tilelang.tvm.target.Target(_ADRENO_750_TARGET)
+    vk_kloop_src = _lower_to_spirv(make_vulkan_kloop_offset_prim_func(gemm), target=adreno_target)
+    assert "PushConstant" in vk_kloop_src
+
+
+@tilelang.testing.requires_vulkan
+def test_vulkan_uma_zero_copy_shared_buffers():
+    uma_info = query_vulkan_uma_support(0)
+    assert uma_info["available"] is True
+
+    @T.prim_func
+    def scale_add(A: T.Tensor((256,), "float32"), B: T.Tensor((256,), "float32")):
+        with T.Kernel(4, threads=64) as bx:
+            for i in T.Parallel(64):
+                B[bx * 64 + i] = A[bx * 64 + i] * 2.5 + 1.0
+
+    vk_kernel = tilelang.compile(scale_add, out_idx=None, target="vulkan", execution_backend="tvm_ffi")
+    a_pair = alloc_uma_tensor_pair((256,), "float32", device_id=0)
+    b_pair = alloc_uma_tensor_pair((256,), "float32", device_id=0)
+
+    src = torch.arange(256, dtype=torch.float32) * 0.5 - 3.0
+    a_pair.cpu_tensor.copy_(src)
+    b_pair.cpu_tensor.fill_(-999.0)
+
+    vk_kernel(a_pair.vk_tensor, b_pair.vk_tensor)
+    sync_vulkan_uma(0)
+    torch.testing.assert_close(b_pair.cpu_tensor, src * 2.5 + 1.0, rtol=1e-6, atol=1e-6)
+
+    # Mutate in-place on CPU and verify second zero-copy dispatch observes the new values.
+    src2 = src * -1.0 + 7.0
+    a_pair.cpu_tensor.copy_(src2)
+    vk_kernel(a_pair.vk_tensor, b_pair.vk_tensor)
+    sync_vulkan_uma(0)
+    torch.testing.assert_close(b_pair.cpu_tensor, src2 * 2.5 + 1.0, rtol=1e-6, atol=1e-6)
+
+
+@tilelang.testing.requires_vulkan
+@pytest.mark.parametrize(
+    "dtype,accum_dtype,block_k,tol",
+    [
+        ("float16", "float32", 32, 1e-2),
+        ("float16", "float16", 32, 2e-2),
+        ("float32", "float32", 32, 1e-4),
+    ],
+)
+def test_kloop_mid_tile_handoff_skinny_gemm(dtype, accum_dtype, block_k, tol):
+    M, N, K = 64, 256, 1024
+    torch_dtype = getattr(torch, dtype)
+    torch.manual_seed(0)
+    scale = 1.0 / math.sqrt(K)
+    A = (torch.randn((M, K), dtype=torch.float32) * scale).to(torch_dtype)
+    B = (torch.randn((K, N), dtype=torch.float32) * scale).to(torch_dtype)
+    ref = (A.float() @ B.float()).to(torch_dtype)
+
+    gemm = _make_gemm_kernel(M, N, K, block_M=64, block_N=64, block_K=block_k, dtype=dtype, accum_dtype=accum_dtype)
+    executor = compile_preemptive_tile_handoff(gemm, enable_kloop_handoff=True)
+    assert executor.kloop_enabled is True
+
+    splits = [(0, 0), (0, 1), (0, 17), (1, 0), (1, 15), (2, 31), (3, 19), (4, 0)]
+
+    # Staging path (use_prestaged=True)
+    executor.prestage(A, B)
+    for ts, ks in splits:
+        res = executor.run(A, B, tile_split=ts, k_split=ks, use_prestaged=True)
+        assert res.total_tiles == 4
+        assert res.total_k_steps == 32
+        assert res.zero_copy_uma is False
+        assert res.cpu_tiles == ts
+        assert res.completed_k == ks
+        assert res.gpu_tiles == 4 - ts
+        assert res.preempted is (ts < 4 or ks > 0)
+        torch.testing.assert_close(res.output.float(), ref.float(), rtol=tol, atol=tol)
+
+    # UMA zero-copy path (use_uma=True)
+    uma_args = executor.prepare_uma(A, B)
+    for ts, ks in splits:
+        uma_args[2].fill_(-77.0)
+        res = executor.run(*uma_args, tile_split=ts, k_split=ks, use_uma=True)
+        assert res.zero_copy_uma is True
+        assert res.vk_upload_ms == 0.0
+        assert res.vk_copyback_ms == 0.0
+        assert res.cpu_tiles == ts
+        assert res.completed_k == ks
+        assert res.gpu_tiles == 4 - ts
+        torch.testing.assert_close(res.output.float(), ref.float(), rtol=tol, atol=tol)
+
+
+@tilelang.testing.requires_vulkan
+def test_live_kloop_preemption_single_tile_gemm():
+    M, N, K = 64, 64, 65536
+    torch.manual_seed(0)
+    scale = 1.0 / math.sqrt(K)
+    A = (torch.randn((M, K), dtype=torch.float32) * scale).to(torch.float16)
+    B = (torch.randn((K, N), dtype=torch.float32) * scale).to(torch.float16)
+    ref = (A.float() @ B.float()).to(torch.float16)
+
+    gemm = _make_gemm_kernel(M, N, K, block_M=64, block_N=64, block_K=32, dtype="float16", accum_dtype="float32")
+    executor = compile_preemptive_tile_handoff(gemm, enable_kloop_handoff=True)
+    assert executor.grid_info.total_tiles == 1
+    assert executor.reduction_info is not None
+    assert executor.reduction_info.num_k_steps == 2048
+
+    uma_args = executor.prepare_uma(A, B)
+    warmup = executor.run(*uma_args, tile_split=0, k_split=16, use_uma=True)
+    torch.testing.assert_close(warmup.output.float(), ref.float(), rtol=1e-2, atol=2e-2)
+
+    res = executor.run(*uma_args, preempt_after_ms=2.0, use_uma=True)
+    assert res.total_tiles == 1
+    assert res.cpu_tiles == 0
+    assert 0 < res.completed_k < 2048
+    assert res.gpu_tiles == 1
+    assert res.preempted is True
+    assert res.zero_copy_uma is True
+    assert res.vk_upload_ms == 0.0
+    assert res.vk_copyback_ms == 0.0
+    torch.testing.assert_close(res.output.float(), ref.float(), rtol=1e-2, atol=2e-2)
 
 
 if __name__ == "__main__":
