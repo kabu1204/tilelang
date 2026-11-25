@@ -55,6 +55,7 @@ public:
 
   void VisitStmt_(const AssertStmtNode *op) final;  // NOLINT(*)
   void VisitStmt_(const AllocBufferNode *op) final; // NOLINT(*)
+  void VisitStmt_(const AttrStmtNode *op) final;    // NOLINT(*)
 
   void GenerateForwardFunctionDeclarations(ffi::String global_symbol,
                                            const ffi::Array<Type> &arg_types,

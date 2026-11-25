@@ -1,12 +1,16 @@
 #pragma once
 
-#include "half.hpp"
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 
+#if defined(__aarch64__) && defined(__ARM_FP16_FORMAT_IEEE)
+using half = _Float16;
+#else
+#include "half.hpp"
 using half_float::half;
+#endif
 
 // Vector types for CPU codegen.
 // The C codegen emits vector pointer casts like *(float4*)(ptr + offset)
@@ -18,6 +22,10 @@ template <typename T, int N> struct vec_type {
   explicit vec_type(T v) {
     for (int i = 0; i < N; i++)
       data[i] = v;
+  }
+  template <typename U> explicit vec_type(const vec_type<U, N> &o) {
+    for (int i = 0; i < N; i++)
+      data[i] = static_cast<T>(o.data[i]);
   }
   vec_type operator+(const vec_type &o) const {
     vec_type r;

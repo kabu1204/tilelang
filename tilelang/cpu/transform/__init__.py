@@ -3,6 +3,22 @@
 from .. import _ffi_api
 
 
+def LowerCPUMemoryScopes():
+    """Rewrite shared and fragment memory scopes to local and drop shared barriers.
+
+    CPU targets have no SIMT threads or hardware shared memory, so single-source
+    kernels allocating ``"shared"``, ``"shared.dyn"``, or ``"local.fragment"``
+    buffers and synchronizing via ``tvm_storage_sync("shared")`` are lowered
+    to stack-local allocations before layout inference and tile-op lowering.
+
+    Returns
+    -------
+    fpass : tvm.transform.Pass
+        The result pass
+    """
+    return _ffi_api.LowerCPUMemoryScopes()  # type: ignore
+
+
 def LowerCPUAtomics():
     """Lower tl.atomic_*_elem_op intrinsics to serial read-modify-write.
 

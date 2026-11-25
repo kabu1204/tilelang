@@ -172,7 +172,8 @@ class LibraryGenerator:
             src = tempfile.NamedTemporaryFile(mode="w", suffix=".cpp", delete=False)  # noqa: SIM115
             libpath = src.name.replace(".cpp", ".so")
 
-            command = [get_cplus_compiler(), "-std=c++17", "-fPIC", "-shared", src.name]
+            opt_flags = [] if any(opt.startswith("-O") for opt in extra_compile_options) else ["-O3", "-ffp-contract=fast"]
+            command = [get_cplus_compiler(), "-std=c++17", *opt_flags, "-Wno-unused-value", "-fPIC", "-shared", src.name]
             command += [
                 "-I" + TILELANG_TEMPLATE_PATH,
             ]

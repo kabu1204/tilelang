@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import nullcontext
 
 from tvm import IRModule
 from tvm.target import Target
@@ -27,7 +28,8 @@ class PassPipeline:
             # caller's session.
             from tilelang.instrumentation import pass_pipeline
 
-            with pass_pipeline(self.name):
+            target_ctx = target if isinstance(target, Target) else nullcontext()
+            with pass_pipeline(self.name), target_ctx:
                 return self._lower(mod, target)
         except Exception as exc:
             # Compiler passes append a machine-readable `--> file:line:col`

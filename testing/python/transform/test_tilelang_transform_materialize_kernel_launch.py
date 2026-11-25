@@ -178,7 +178,7 @@ def test_each_dialect_declares_its_own_launch_annotations():
         "tilelang.rocm.language": {"threads", "prelude"},
         "tilelang.metal.language": {"threads", "prelude"},
         "tilelang.webgpu.language": {"threads"},
-        "tilelang.cpu.language": {"prelude"},
+        "tilelang.cpu.language": {"threads", "prelude"},
     }
     for module, keys in expected.items():
         dialect = importlib.import_module(module)
@@ -188,22 +188,21 @@ def test_each_dialect_declares_its_own_launch_annotations():
     assert T.Kernel is importlib.import_module("tilelang.cuda.language").Kernel
 
 
-def test_cpu_dialect_kernel_has_no_threads():
+def test_cpu_dialect_kernel_accepts_threads_hint():
     from tilelang.cpu import language as Tcpu
-
-    with pytest.raises(TypeError, match="unexpected keyword argument 'threads'"):
-
-        @Tcpu.prim_func
-        def main(A: Tcpu.Tensor((16,), "int32")):
-            with Tcpu.Kernel(1, threads=128):
-                A[0] = 0
 
     @Tcpu.prim_func
     def ok(A: Tcpu.Tensor((16,), "int32")):
-        with Tcpu.Kernel(1, prelude="// cpu"):
+        with Tcpu.Kernel(1, threads=128, prelude="// cpu"):
             A[0] = 0
 
-    assert str(_root_block(ok).annotations["pragma_import_c"]) == "// cpu"
+    annotations = _root_block(ok).annotations
+    assert [int(x) for x in annotations["tl.launch_threads"]] == [128, 1, 1]
+    assert str(annotations["pragma_import_c"]) == "// cpu"
+
+    lowered = _materialize(ok, "c", lower_thread_binding=False)
+    assert _thread_extents(lowered) == {}
+    assert _launch_placeholders(lowered) == []
 
 
 def test_simt_binds_requested_threads():

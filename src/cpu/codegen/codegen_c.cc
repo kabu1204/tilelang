@@ -16,6 +16,7 @@
 #include "support/str_escape.h"
 #include "target/build_common.h"
 #include "target/source/codegen_params.h"
+#include "transform/common/attr.h"
 
 #include <cmath>
 #include <sstream>
@@ -455,6 +456,22 @@ void CodeGenTileLangC::VisitStmt_(const AllocBufferNode *op) {
   stream << ' ' << vid << '[' << constant_size << "];\n";
 
   RegisterHandleType(op->buffer->data.get(), op->buffer->dtype);
+  if (op->annotations.count(tirx::attr::kVolatile)) {
+    MarkVolatile(op->buffer->data.get());
+  }
+}
+
+void CodeGenTileLangC::VisitStmt_(const AttrStmtNode *op) { // NOLINT(*)
+  if (op->attr_key == tl::attr::volatile_scope) {
+    if (const auto *var = op->node.as<VarNode>()) {
+      MarkVolatile(var);
+    } else if (const auto *buf = op->node.as<BufferNode>()) {
+      MarkVolatile(buf->data.get());
+    }
+    this->PrintStmt(op->body);
+    return;
+  }
+  CodeGenC::VisitStmt_(op);
 }
 
 void CodeGenTileLangC::VisitExpr_(const MinNode *op,
