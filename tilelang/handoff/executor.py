@@ -1,0 +1,949 @@
+"""Runtime executor and compilation entrypoint for preemptive CPU -> Vulkan handoff."""
+
+from __future__ import annotations
+
+import ctypes
+import statistics
+import threading
+import time
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
+
+import tilelang
+from tilelang import tvm
+from tilelang.engine.lower import extrac_params
+from tilelang.engine.param import KernelParam
+from tilelang.jit.kernel import JITKernel
+from tvm import tirx
+
+from .analysis import (
+    KernelGridInfo,
+    OutputTileSpec,
+    ReductionLoopInfo,
+    TargetLike,
+    _to_int_shape,
+    inspect_kernel_grid,
+    inspect_reduction_loop,
+)
+from .scheduler import (
+    AdaptiveHandoffPolicy,
+    ExecutionMode,
+    HandoffCostModel,
+    HandoffMonitorHandle,
+    MonitorTelemetry,
+    has_native_handoff_monitor,
+)
+from .transforms import (
+    make_cpu_kloop_preemptible_prim_func,
+    make_cpu_preemptible_prim_func,
+    make_vulkan_kloop_offset_prim_func,
+    make_vulkan_offset_prim_func,
+)
+from .uma import UMABufferPair, alloc_uma_tensor_pair, sync_vulkan_uma
+
+
+@dataclass
+class HandoffResult:
+    """Execution summary and outputs produced by :class:`PreemptiveTileHandoffExecutor`."""
+
+    outputs: list[Any]
+    cpu_tiles: int
+    gpu_tiles: int
+    total_tiles: int
+    preempted: bool
+    cpu_ms: float
+    vk_upload_ms: float
+    vk_kernel_ms: float
+    vk_copyback_ms: float
+    total_ms: float
+    completed_k: int = 0
+    total_k_steps: int = 1
+    zero_copy_uma: bool = False
+    trigger_reason: str = "none"
+    trigger_time_ms: float = 0.0
+    observed_cpu_rate: float = 0.0
+    peak_slowdown: float = 1.0
+    est_cpu_rem_ms: float = 0.0
+    est_vk_rem_ms: float = 0.0
+    monitor_polls: int = 0
+
+    @property
+    def output(self) -> Any:
+        """Return the sole output tensor directly, or a tuple for multi-output kernels."""
+        if len(self.outputs) == 1:
+            return self.outputs[0]
+        return tuple(self.outputs)
+
+
+class PreemptiveTileHandoffExecutor:
+    """Runtime orchestrator that starts on CPU and hands off remaining tiles (and K-steps) to Vulkan."""
+
+    def __init__(
+        self,
+        orig_func: tirx.PrimFunc,
+        grid_info: KernelGridInfo,
+        cpu_kernel: JITKernel,
+        vulkan_kernel: JITKernel,
+        vulkan_device_id: int = 0,
+        reduction_info: ReductionLoopInfo | None = None,
+        kloop_enabled: bool = False,
+        k_check_stride: int = 1,
+        progress_stride: int = 1,
+    ) -> None:
+        self.orig_func = orig_func
+        self.grid_info = grid_info
+        self.cpu_kernel = cpu_kernel
+        self.vulkan_kernel = vulkan_kernel
+        self.vulkan_device_id = vulkan_device_id
+        self.vulkan_device = tvm.vulkan(vulkan_device_id)
+        self.reduction_info = reduction_info
+        self.kloop_enabled = bool(kloop_enabled)
+        if self.kloop_enabled and self.reduction_info is None:
+            raise ValueError("kloop_enabled=True requires a non-None reduction_info")
+        self.k_check_stride = max(1, int(k_check_stride))
+        self.progress_stride = max(1, int(progress_stride))
+
+        k_steps = self.reduction_info.num_k_steps if (self.kloop_enabled and self.reduction_info is not None) else 1
+        self.total_steps = grid_info.total_tiles * k_steps
+
+        self._orig_params: list[KernelParam] = extrac_params(orig_func)
+        self._out_idx_set: set[int] = set(grid_info.out_indices)
+        self._out_spec_by_idx: dict[int, OutputTileSpec] = {spec.param_idx: spec for spec in grid_info.output_specs}
+        self._vk_tensors: dict[int, Any] = {}
+        self._band_staging: dict[tuple[tuple[int, ...], str], Any] = {}
+        self._prestaged: bool = False
+        self._partial_acc_cpu: Any = None
+        self._partial_acc_vk: Any = None
+        self._uma_pairs: dict[int, UMABufferPair] = {}
+        self._uma_full_args: list[Any] | None = None
+        self._partial_acc_uma: UMABufferPair | None = None
+        self._uma_prepared: bool = False
+        self._cost_models: dict[ExecutionMode, HandoffCostModel] = {}
+
+    def _unpack_call_args(self, args: tuple[Any, ...]) -> tuple[list[Any], list[Any]]:
+        """Accept either full params ``(inputs + outputs)`` or input-only arguments."""
+        import torch
+
+        n_total = len(self._orig_params)
+        n_outs = len(self.grid_info.out_indices)
+        n_inputs = n_total - n_outs
+
+        if len(args) == n_total:
+            full_args = list(args)
+        elif len(args) == n_inputs:
+            full_args = [None] * n_total
+            in_cursor = 0
+            for idx, _kparam in enumerate(self._orig_params):
+                if idx in self._out_idx_set:
+                    spec = self._out_spec_by_idx[idx]
+                    torch_dtype = getattr(torch, spec.dtype)
+                    full_args[idx] = torch.empty(spec.shape, dtype=torch_dtype, device="cpu")
+                else:
+                    full_args[idx] = args[in_cursor]
+                    in_cursor += 1
+        else:
+            raise ValueError(f"Expected {n_inputs} input args (or {n_total} full args including outputs), got {len(args)}")
+
+        for idx, kparam in enumerate(self._orig_params):
+            if not kparam.is_scalar():
+                tensor = full_args[idx]
+                if not isinstance(tensor, torch.Tensor):
+                    raise TypeError(f"Buffer argument at index {idx} must be a torch.Tensor, got {type(tensor)}")
+                if tensor.device.type != "cpu":
+                    raise ValueError(f"Expected CPU torch.Tensor at argument index {idx}, got device {tensor.device}")
+                if not tensor.is_contiguous():
+                    raise ValueError(f"Buffer argument at index {idx} must be contiguous")
+
+        outputs = [full_args[idx] for idx in self.grid_info.out_indices]
+        return full_args, outputs
+
+    @staticmethod
+    def _validate_int32_flag(tensor: Any, name: str) -> None:
+        import torch
+
+        if not isinstance(tensor, torch.Tensor) or tensor.dtype != torch.int32 or tensor.numel() < 1:
+            raise ValueError(f"{name} must be a CPU torch.int32 Tensor with at least 1 element")
+        if tensor.device.type != "cpu" or not tensor.is_contiguous():
+            raise ValueError(f"{name} must be a contiguous CPU tensor")
+
+    def _ensure_vk_tensors(self, full_args: Sequence[Any]) -> None:
+        """Allocate persistent Vulkan ``TVMTensor`` buffers once per parameter layout."""
+        for idx, kparam in enumerate(self._orig_params):
+            if kparam.is_scalar():
+                continue
+            shape = _to_int_shape(self.orig_func.buffer_map[self.orig_func.params[idx]].shape)
+            dtype = str(self.orig_func.buffer_map[self.orig_func.params[idx]].dtype)
+            existing = self._vk_tensors.get(idx)
+            if existing is not None and tuple(existing.shape) == shape and str(existing.dtype) == dtype:
+                continue
+            self._vk_tensors[idx] = tvm.runtime.empty(shape, dtype, self.vulkan_device)
+
+    def _ensure_partial_acc_staging(self) -> None:
+        """Allocate persistent host + Vulkan partial-accumulator scratchpad for K-loop staging handoff."""
+        import torch
+
+        if not self.kloop_enabled:
+            return
+        assert self.reduction_info is not None
+        if self._partial_acc_cpu is None:
+            torch_dtype = getattr(torch, self.reduction_info.acc_dtype)
+            self._partial_acc_cpu = torch.zeros(self.reduction_info.acc_shape, dtype=torch_dtype, device="cpu")
+        if self._partial_acc_vk is None:
+            self._partial_acc_vk = tvm.runtime.empty(
+                self.reduction_info.acc_shape,
+                self.reduction_info.acc_dtype,
+                self.vulkan_device,
+            )
+
+    def _upload_inputs_to_vulkan(self, full_args: Sequence[Any]) -> float:
+        """Upload all non-output tensor arguments from host memory to Vulkan device buffers."""
+        t0 = time.perf_counter()
+        self._ensure_vk_tensors(full_args)
+        self._ensure_partial_acc_staging()
+        for idx, kparam in enumerate(self._orig_params):
+            if kparam.is_scalar() or idx in self._out_idx_set:
+                continue
+            cpu_tensor = full_args[idx]
+            nbytes = int(cpu_tensor.numel() * cpu_tensor.element_size())
+            if nbytes > 0:
+                tvm.runtime._ffi_api.TVMTensorCopyFromBytes(
+                    self._vk_tensors[idx],
+                    ctypes.c_void_p(cpu_tensor.data_ptr()),
+                    nbytes,
+                )
+        self.vulkan_device.sync()
+        return (time.perf_counter() - t0) * 1000.0
+
+    def prestage(self, *args: Any) -> float:
+        """Pre-allocate Vulkan buffers and upload input tensors ahead of preemptive handoff."""
+        if not self.vulkan_device.exist:
+            raise RuntimeError("Vulkan device is not available for prestaging")
+        full_args, _ = self._unpack_call_args(args)
+        upload_ms = self._upload_inputs_to_vulkan(full_args)
+        self._prestaged = True
+        return upload_ms
+
+    def prepare_uma(self, *args: Any) -> list[Any]:
+        """Allocate zero-copy Vulkan UMA shared buffers and populate input tensors.
+
+        Returns the full list of CPU-mapped ``torch.Tensor`` (and scalar) arguments backed
+        directly by shared physical memory so subsequent ``executor.run(*uma_args, use_uma=True)``
+        calls run with zero upload or copyback DMA.
+        """
+        if not self.vulkan_device.exist:
+            raise RuntimeError(f"Vulkan device {self.vulkan_device_id} is not available for UMA allocation")
+        full_args, _ = self._unpack_call_args(args)
+        uma_full_args: list[Any] = [None] * len(self._orig_params)
+
+        for idx, kparam in enumerate(self._orig_params):
+            if kparam.is_scalar():
+                uma_full_args[idx] = full_args[idx]
+                continue
+            buf = self.orig_func.buffer_map[self.orig_func.params[idx]]
+            shape = _to_int_shape(buf.shape)
+            dtype = str(buf.dtype)
+            pair = self._uma_pairs.get(idx)
+            if pair is None or pair.shape != shape or pair.dtype != dtype:
+                pair = alloc_uma_tensor_pair(shape, dtype, device_id=self.vulkan_device_id)
+                self._uma_pairs[idx] = pair
+            if idx not in self._out_idx_set and pair.cpu_tensor.data_ptr() != full_args[idx].data_ptr():
+                pair.cpu_tensor.copy_(full_args[idx])
+            uma_full_args[idx] = pair.cpu_tensor
+
+        if self.kloop_enabled and self._partial_acc_uma is None:
+            assert self.reduction_info is not None
+            self._partial_acc_uma = alloc_uma_tensor_pair(
+                self.reduction_info.acc_shape,
+                self.reduction_info.acc_dtype,
+                device_id=self.vulkan_device_id,
+            )
+
+        self._uma_full_args = uma_full_args
+        self._uma_prepared = True
+        return list(uma_full_args)
+
+    def _get_band_staging(self, shape: tuple[int, int], torch_dtype: Any) -> Any:
+        import torch
+
+        key = (shape, str(torch_dtype))
+        buf = self._band_staging.get(key)
+        if buf is None:
+            buf = torch.empty(shape, dtype=torch_dtype, device="cpu")
+            self._band_staging[key] = buf
+        return buf
+
+    def _copyback_output_tail(
+        self,
+        spec: OutputTileSpec,
+        cpu_tensor: Any,
+        vk_tensor: Any,
+        k: int,
+        total_tiles: int,
+    ) -> None:
+        """Copy only GPU-written regions ``[k, total_tiles)`` back to ``cpu_tensor``."""
+        if k >= total_tiles or spec.total_bytes == 0:
+            return
+
+        if k <= 0 or spec.mode == "full":
+            if 0 < k < total_tiles and spec.mode == "full":
+                raise RuntimeError(
+                    f"Output buffer {spec.name!r} uses non-disjoint or unsupported tile indexing ({spec.mode}); "
+                    "cannot safely perform partial CPU/GPU merge without clobbering CPU-completed tiles"
+                )
+            tvm.runtime._ffi_api.TVMTensorCopyToBytes(
+                vk_tensor,
+                ctypes.c_void_p(cpu_tensor.data_ptr()),
+                spec.total_bytes,
+            )
+            return
+
+        if spec.mode == "linear_1d":
+            assert spec.tile_n is not None
+            elem_start = min(k * spec.tile_n, spec.shape[0])
+            if elem_start >= spec.shape[0]:
+                return
+            byte_offset = elem_start * spec.itemsize
+            nbytes = spec.total_bytes - byte_offset
+            view = vk_tensor._create_view((spec.shape[0] - elem_start,), spec.dtype, byte_offset)
+            tvm.runtime._ffi_api.TVMTensorCopyToBytes(
+                view,
+                ctypes.c_void_p(cpu_tensor.data_ptr() + byte_offset),
+                nbytes,
+            )
+            return
+
+        # spec.mode == "row_major_2d"
+        assert spec.tile_m is not None and spec.tile_n is not None
+        rows, cols = spec.shape
+        gx = spec.gx
+        r0 = k // gx
+        c0 = k % gx
+        row_start = min(r0 * spec.tile_m, rows)
+        if row_start >= rows:
+            return
+        row_stride_bytes = cols * spec.itemsize
+
+        if c0 == 0:
+            tail_rows = rows - row_start
+            byte_offset = row_start * row_stride_bytes
+            nbytes = tail_rows * row_stride_bytes
+            view = vk_tensor._create_view((tail_rows, cols), spec.dtype, byte_offset)
+            tvm.runtime._ffi_api.TVMTensorCopyToBytes(
+                view,
+                ctypes.c_void_p(cpu_tensor.data_ptr() + byte_offset),
+                nbytes,
+            )
+            return
+
+        row_end = min((r0 + 1) * spec.tile_m, rows)
+        band_rows = row_end - row_start
+        col_start = c0 * spec.tile_n
+
+        # Copy the split row-band once into a small host staging buffer and slice only
+        # columns >= col_start so CPU-completed columns [0, col_start) remain intact.
+        if band_rows > 0 and col_start < cols:
+            band_offset = row_start * row_stride_bytes
+            band_bytes = band_rows * row_stride_bytes
+            band_view = vk_tensor._create_view((band_rows, cols), spec.dtype, band_offset)
+            band_buf = self._get_band_staging((band_rows, cols), cpu_tensor.dtype)
+            tvm.runtime._ffi_api.TVMTensorCopyToBytes(
+                band_view,
+                ctypes.c_void_p(band_buf.data_ptr()),
+                band_bytes,
+            )
+            cpu_tensor[row_start:row_end, col_start:cols].copy_(band_buf[:, col_start:cols])
+
+        if row_end < rows:
+            tail_rows = rows - row_end
+            tail_offset = row_end * row_stride_bytes
+            tail_bytes = tail_rows * row_stride_bytes
+            tail_view = vk_tensor._create_view((tail_rows, cols), spec.dtype, tail_offset)
+            tvm.runtime._ffi_api.TVMTensorCopyToBytes(
+                tail_view,
+                ctypes.c_void_p(cpu_tensor.data_ptr() + tail_offset),
+                tail_bytes,
+            )
+
+    def _resolve_kloop_schedule(
+        self,
+        total_tiles: int,
+        tile_split: int | None,
+        k_split: int | None,
+    ) -> tuple[int, int, int]:
+        """Resolve ``(cpu_tile_end, k_split_tile, k_split_step)`` for K-loop handoff."""
+        assert self.reduction_info is not None
+        num_k = self.reduction_info.num_k_steps
+        if k_split is None:
+            return (total_tiles if tile_split is None else int(tile_split)), -1, num_k
+
+        k_val = int(k_split)
+        if k_val < 0 or k_val > num_k:
+            raise ValueError(f"k_split must be in [0, {num_k}], got {k_split}")
+
+        split_tile = 0 if tile_split is None else int(tile_split)
+        if k_val == 0:
+            return split_tile, -1, num_k
+        if k_val == num_k:
+            return min(total_tiles, split_tile + 1), -1, num_k
+        if split_tile >= total_tiles:
+            raise ValueError(f"k_split={k_val} requires tile_split < {total_tiles}, got tile_split={split_tile}")
+        return split_tile + 1, split_tile, k_val
+
+    def _prepare_uma_run_args(self, args: tuple[Any, ...]) -> tuple[list[Any], list[Any], list[tuple[int, Any]]]:
+        """Resolve UMA full arguments; only external non-UMA output buffers trigger host copyback."""
+        if not args:
+            if not self._uma_prepared or self._uma_full_args is None:
+                raise RuntimeError("use_uma=True with no positional args requires calling prepare_uma(...) first")
+            full_args = list(self._uma_full_args)
+            outputs = [full_args[idx] for idx in self.grid_info.out_indices]
+            return full_args, outputs, []
+
+        caller_args, caller_outputs = self._unpack_call_args(args)
+        uma_full_args = self.prepare_uma(*caller_args)
+        external_outputs: list[tuple[int, Any]] = []
+        for idx in self.grid_info.out_indices:
+            if caller_args[idx].data_ptr() != uma_full_args[idx].data_ptr():
+                external_outputs.append((idx, caller_args[idx]))
+        outputs = caller_outputs if external_outputs else [uma_full_args[idx] for idx in self.grid_info.out_indices]
+        return uma_full_args, outputs, external_outputs
+
+    def _run_cpu_slice(
+        self,
+        full_args: Sequence[Any],
+        cpu_tile_end: int,
+        k_split_tile: int,
+        k_split_step: int,
+        use_uma: bool,
+    ) -> float:
+        import torch
+
+        flag_tensor = torch.zeros((1,), dtype=torch.int32, device="cpu")
+        completed_tensor = torch.zeros((1,), dtype=torch.int32, device="cpu")
+        t0 = time.perf_counter()
+        if self.kloop_enabled:
+            completed_k_tensor = torch.zeros((1,), dtype=torch.int32, device="cpu")
+            progress_tensor = torch.zeros((1,), dtype=torch.int64, device="cpu")
+            if use_uma:
+                assert self._partial_acc_uma is not None
+                partial_acc_cpu = self._partial_acc_uma.cpu_tensor
+            else:
+                self._ensure_partial_acc_staging()
+                partial_acc_cpu = self._partial_acc_cpu
+            self.cpu_kernel(
+                *full_args,
+                partial_acc_cpu,
+                0,
+                cpu_tile_end,
+                k_split_tile,
+                k_split_step,
+                flag_tensor,
+                completed_tensor,
+                completed_k_tensor,
+                progress_tensor,
+            )
+        else:
+            self.cpu_kernel(*full_args, 0, cpu_tile_end, flag_tensor, completed_tensor)
+        return (time.perf_counter() - t0) * 1000.0
+
+    def _run_vk_slice(
+        self,
+        full_args: Sequence[Any],
+        cpu_tiles: int,
+        completed_k: int,
+        mode: ExecutionMode,
+    ) -> float:
+        total_tiles = self.grid_info.total_tiles
+        gpu_tiles = max(0, total_tiles - cpu_tiles)
+        if gpu_tiles <= 0:
+            return 0.0
+
+        t0 = time.perf_counter()
+        if mode == "uma":
+            vk_call_args = [
+                full_args[idx] if kparam.is_scalar() else self._uma_pairs[idx].vk_tensor for idx, kparam in enumerate(self._orig_params)
+            ]
+            if self.kloop_enabled:
+                assert self._partial_acc_uma is not None
+                self.vulkan_kernel(*vk_call_args, self._partial_acc_uma.vk_tensor, cpu_tiles, gpu_tiles, completed_k)
+            else:
+                self.vulkan_kernel(*vk_call_args, cpu_tiles, gpu_tiles)
+            sync_vulkan_uma(self.vulkan_device_id)
+            return (time.perf_counter() - t0) * 1000.0
+
+        if mode == "ondemand":
+            self._upload_inputs_to_vulkan(full_args)
+        else:
+            self._ensure_vk_tensors(full_args)
+            self._ensure_partial_acc_staging()
+
+        if self.kloop_enabled and completed_k > 0:
+            assert self.reduction_info is not None
+            tvm.runtime._ffi_api.TVMTensorCopyFromBytes(
+                self._partial_acc_vk,
+                ctypes.c_void_p(self._partial_acc_cpu.data_ptr()),
+                self.reduction_info.acc_bytes,
+            )
+            self.vulkan_device.sync()
+
+        vk_call_args = [full_args[idx] if kparam.is_scalar() else self._vk_tensors[idx] for idx, kparam in enumerate(self._orig_params)]
+        if self.kloop_enabled:
+            self.vulkan_kernel(*vk_call_args, self._partial_acc_vk, cpu_tiles, gpu_tiles, completed_k)
+        else:
+            self.vulkan_kernel(*vk_call_args, cpu_tiles, gpu_tiles)
+        self.vulkan_device.sync()
+
+        for spec in self.grid_info.output_specs:
+            self._copyback_output_tail(
+                spec=spec,
+                cpu_tensor=full_args[spec.param_idx],
+                vk_tensor=self._vk_tensors[spec.param_idx],
+                k=cpu_tiles,
+                total_tiles=total_tiles,
+            )
+        self.vulkan_device.sync()
+        return (time.perf_counter() - t0) * 1000.0
+
+    def calibrate(
+        self,
+        *args: Any,
+        use_uma: bool = False,
+        use_prestaged: bool = False,
+        warmup: int = 2,
+        runs: int = 3,
+        cpu_sample_tiles: int | None = None,
+        cpu_sample_k: int | None = None,
+    ) -> HandoffCostModel:
+        """Calibrate healthy CPU throughput and Vulkan fixed/variable latencies."""
+        if use_uma and use_prestaged:
+            raise ValueError("use_uma and use_prestaged are mutually exclusive")
+        if not self.vulkan_device.exist:
+            raise RuntimeError(f"Vulkan device {self.vulkan_device_id} is not available for calibration")
+
+        mode: ExecutionMode = "uma" if use_uma else ("prestaged" if use_prestaged else "ondemand")
+        if use_uma:
+            call_args, _, _ = self._prepare_uma_run_args(args)
+        else:
+            if not args:
+                raise ValueError("calibrate() requires tensor arguments when use_uma=False")
+            call_args, _ = self._unpack_call_args(args)
+            if use_prestaged:
+                self.prestage(*call_args)
+
+        total_tiles = self.grid_info.total_tiles
+        num_k = self.reduction_info.num_k_steps if (self.kloop_enabled and self.reduction_info is not None) else 1
+        total_steps = self.total_steps
+
+        if cpu_sample_k is not None:
+            if not self.kloop_enabled:
+                raise ValueError("cpu_sample_k requires enable_kloop_handoff=True")
+            ts = 0 if cpu_sample_tiles is None else min(total_tiles - 1, max(0, int(cpu_sample_tiles)))
+            ks = min(num_k, max(1, int(cpu_sample_k)))
+            cpu_end, k_tile, k_step = self._resolve_kloop_schedule(total_tiles, ts, ks)
+            sample_steps = ts * num_k + ks
+        elif cpu_sample_tiles is not None:
+            ts = min(total_tiles, max(1, int(cpu_sample_tiles)))
+            cpu_end, k_tile, k_step = (ts, -1, num_k)
+            sample_steps = ts * num_k
+        elif total_tiles > 32:
+            ts = min(total_tiles, max(8, total_tiles // 16))
+            cpu_end, k_tile, k_step = (ts, -1, num_k)
+            sample_steps = ts * num_k
+        elif self.kloop_enabled and total_steps > 1024 and num_k > 256:
+            ks = min(num_k, max(256, num_k // 4))
+            cpu_end, k_tile, k_step = self._resolve_kloop_schedule(total_tiles, 0, ks)
+            sample_steps = ks
+        else:
+            cpu_end, k_tile, k_step = (total_tiles, -1, num_k)
+            sample_steps = total_steps
+
+        n_warmup = max(0, int(warmup))
+        n_runs = max(1, int(runs))
+
+        min_tile = max(0, total_tiles - 1)
+        min_k = (num_k - 1) if (self.kloop_enabled and num_k > 1) else 0
+        min_frac = (1.0 / float(total_steps)) if (self.kloop_enabled and num_k > 1) else (1.0 / float(total_tiles))
+
+        # Calibrate Vulkan first and CPU second so CPU DVFS and UMA cache residency
+        # are already warmed up for the caller's subsequent CPU execution.
+        for _ in range(n_warmup):
+            self._run_vk_slice(call_args, 0, 0, mode)
+        vk_full_samples = [self._run_vk_slice(call_args, 0, 0, mode) for _ in range(n_runs)]
+        vk_total_full = statistics.median(vk_full_samples)
+
+        if min_frac < 0.99:
+            for _ in range(n_warmup):
+                self._run_vk_slice(call_args, min_tile, min_k, mode)
+            vk_min_samples = [self._run_vk_slice(call_args, min_tile, min_k, mode) for _ in range(n_runs)]
+            vk_total_min = statistics.median(vk_min_samples)
+            vk_var = max(0.05, (vk_total_full - vk_total_min) / max(1e-6, 1.0 - min_frac))
+            vk_fixed = max(0.0, vk_total_full - vk_var)
+        else:
+            vk_fixed = min(0.5, vk_total_full * 0.25)
+            vk_var = max(0.0, vk_total_full - vk_fixed)
+
+        for _ in range(n_warmup):
+            self._run_cpu_slice(call_args, cpu_end, k_tile, k_step, use_uma=use_uma)
+        cpu_samples = [self._run_cpu_slice(call_args, cpu_end, k_tile, k_step, use_uma=use_uma) for _ in range(n_runs)]
+        cpu_base_ms = statistics.median(cpu_samples) * (float(total_steps) / float(max(1, sample_steps)))
+
+        model = HandoffCostModel(
+            total_steps=total_steps,
+            cpu_base_ms=cpu_base_ms,
+            vk_fixed_ms=vk_fixed,
+            vk_full_ms=vk_var,
+            mode=mode,
+        )
+        self._cost_models[mode] = model
+        return model
+
+    def get_cost_model(self, mode: ExecutionMode = "uma") -> HandoffCostModel | None:
+        """Return cached cost model for ``mode``, or ``None`` if not calibrated yet."""
+        return self._cost_models.get(mode)
+
+    def run(
+        self,
+        *args: Any,
+        tile_split: int | None = None,
+        k_split: int | None = None,
+        preempt_after_ms: float | None = None,
+        preempt_flag: Any = None,
+        use_prestaged: bool = False,
+        use_uma: bool = False,
+        policy: AdaptiveHandoffPolicy | None = None,
+        cost_model: HandoffCostModel | None = None,
+        gpu_busy: bool = False,
+        gpu_busy_flag: Any = None,
+        use_native_timer: bool = True,
+    ) -> HandoffResult:
+        """Execute tiles ``[0, ...)`` on CPU until preempted or split, then finish remaining work on Vulkan."""
+        import torch
+
+        t_total0 = time.perf_counter()
+        total_tiles = self.grid_info.total_tiles
+
+        if use_uma and use_prestaged:
+            raise ValueError("use_uma and use_prestaged are mutually exclusive")
+        if preempt_after_ms is not None and policy is not None:
+            raise ValueError("preempt_after_ms and policy are mutually exclusive")
+        if k_split is not None and not self.kloop_enabled:
+            raise ValueError("k_split requires enable_kloop_handoff=True during compile_preemptive_tile_handoff")
+        if tile_split is not None and (tile_split < 0 or tile_split > total_tiles):
+            raise ValueError(f"tile_split must be in [0, {total_tiles}], got {tile_split}")
+        if use_prestaged and not self._prestaged:
+            raise RuntimeError("use_prestaged=True requires calling executor.prestage(...) first")
+
+        if preempt_flag is not None:
+            self._validate_int32_flag(preempt_flag, "preempt_flag")
+            flag_tensor = preempt_flag
+        else:
+            flag_tensor = torch.zeros((1,), dtype=torch.int32, device="cpu")
+
+        if gpu_busy_flag is not None:
+            self._validate_int32_flag(gpu_busy_flag, "gpu_busy_flag")
+
+        exec_mode: ExecutionMode = "uma" if use_uma else ("prestaged" if use_prestaged else "ondemand")
+        external_outputs: list[tuple[int, Any]] = []
+        if use_uma:
+            full_args, outputs, external_outputs = self._prepare_uma_run_args(args)
+        else:
+            full_args, outputs = self._unpack_call_args(args)
+
+        active_model: HandoffCostModel | None = None
+        bypass_reason: str | None = None
+        if policy is not None:
+            if cost_model is not None:
+                active_model = cost_model
+            else:
+                active_model = self._cost_models.get(exec_mode)
+                if active_model is None:
+                    active_model = self.calibrate(*full_args, use_uma=use_uma, use_prestaged=use_prestaged)
+
+            if policy.mode != "deadline" and tile_split is None and k_split is None:
+                if gpu_busy and policy.gpu_busy_penalty_ms >= 1e5:
+                    bypass_reason = "bypass_gpu_busy"
+                elif (
+                    active_model.cpu_base_ms < policy.min_cpu_ms_for_handoff
+                    and active_model.cpu_base_ms <= active_model.vk_fixed_ms + policy.min_savings_ms
+                ):
+                    bypass_reason = "bypass_small_op"
+
+        completed_tensor = torch.zeros((1,), dtype=torch.int32, device="cpu")
+        if self.kloop_enabled:
+            completed_k_tensor = torch.zeros((1,), dtype=torch.int32, device="cpu")
+            progress_tensor = torch.zeros((1,), dtype=torch.int64, device="cpu")
+            cpu_tile_end, k_split_tile, k_split_step = self._resolve_kloop_schedule(total_tiles, tile_split, k_split)
+            if use_uma:
+                assert self._partial_acc_uma is not None
+                partial_acc_cpu = self._partial_acc_uma.cpu_tensor
+            else:
+                self._ensure_partial_acc_staging()
+                partial_acc_cpu = self._partial_acc_cpu
+            live_progress_tensor = progress_tensor
+            live_progress_stride = self.progress_stride
+        else:
+            completed_k_tensor = None
+            progress_tensor = None
+            cpu_tile_end = total_tiles if tile_split is None else int(tile_split)
+            live_progress_tensor = completed_tensor
+            live_progress_stride = 1
+
+        monitor_handle: HandoffMonitorHandle | None = None
+        py_timer: threading.Timer | None = None
+        py_timer_fired = False
+        telemetry: MonitorTelemetry | None = None
+
+        def _trip_preempt() -> None:
+            nonlocal py_timer_fired
+            py_timer_fired = True
+            flag_tensor[0] = 1
+
+        t_cpu0 = time.perf_counter()
+        if cpu_tile_end > 0:
+            if policy is not None and bypass_reason is None:
+                if policy.mode == "deadline" and (policy.deadline_ms is None or policy.deadline_ms <= 0.0):
+                    flag_tensor[0] = 1
+                    telemetry = MonitorTelemetry(triggered=True, trigger_reason="deadline", trigger_time_ms=0.0)
+                else:
+                    monitor_handle = HandoffMonitorHandle(
+                        flag_tensor=flag_tensor,
+                        progress_tensor=live_progress_tensor,
+                        gpu_busy_flag=gpu_busy_flag,
+                        policy=policy,
+                        cost_model=active_model,
+                        total_steps=self.total_steps,
+                        progress_stride=live_progress_stride,
+                    )
+            elif preempt_after_ms is not None:
+                if preempt_after_ms <= 0.0:
+                    flag_tensor[0] = 1
+                    telemetry = MonitorTelemetry(triggered=True, trigger_reason="deadline", trigger_time_ms=0.0)
+                elif use_native_timer and has_native_handoff_monitor():
+                    deadline_policy = AdaptiveHandoffPolicy(
+                        mode="deadline",
+                        deadline_ms=float(preempt_after_ms),
+                        use_native_monitor=True,
+                    )
+                    monitor_handle = HandoffMonitorHandle(
+                        flag_tensor=flag_tensor,
+                        progress_tensor=None,
+                        gpu_busy_flag=None,
+                        policy=deadline_policy,
+                        cost_model=None,
+                        total_steps=self.total_steps,
+                        progress_stride=1,
+                    )
+                else:
+                    py_timer = threading.Timer(preempt_after_ms / 1000.0, _trip_preempt)
+                    py_timer.daemon = True
+                    py_timer.start()
+
+            try:
+                if int(flag_tensor[0].item()) == 0:
+                    if self.kloop_enabled:
+                        self.cpu_kernel(
+                            *full_args,
+                            partial_acc_cpu,
+                            0,
+                            cpu_tile_end,
+                            k_split_tile,
+                            k_split_step,
+                            flag_tensor,
+                            completed_tensor,
+                            completed_k_tensor,
+                            progress_tensor,
+                        )
+                    else:
+                        self.cpu_kernel(*full_args, 0, cpu_tile_end, flag_tensor, completed_tensor)
+            finally:
+                if monitor_handle is not None:
+                    telemetry = monitor_handle.stop()
+                if py_timer is not None:
+                    py_timer.cancel()
+                    if py_timer_fired and telemetry is None:
+                        telemetry = MonitorTelemetry(
+                            triggered=True,
+                            trigger_reason="deadline",
+                            trigger_time_ms=float(preempt_after_ms or 0.0),
+                        )
+        t_cpu1 = time.perf_counter()
+        cpu_ms = (t_cpu1 - t_cpu0) * 1000.0
+
+        cpu_tiles = int(completed_tensor[0].item())
+        completed_k = int(completed_k_tensor[0].item()) if completed_k_tensor is not None else 0
+        total_k_steps = self.reduction_info.num_k_steps if (self.kloop_enabled and self.reduction_info is not None) else 1
+        gpu_tiles = max(0, total_tiles - cpu_tiles)
+        preempted = cpu_tiles < total_tiles or completed_k > 0
+
+        vk_upload_ms = 0.0
+        vk_kernel_ms = 0.0
+        vk_copyback_ms = 0.0
+
+        if gpu_tiles > 0:
+            if not self.vulkan_device.exist:
+                raise RuntimeError(f"Vulkan device {self.vulkan_device_id} is not available for handoff of {gpu_tiles} remaining tiles")
+
+            if use_uma:
+                vk_call_args = [
+                    full_args[idx] if kparam.is_scalar() else self._uma_pairs[idx].vk_tensor for idx, kparam in enumerate(self._orig_params)
+                ]
+                t_vk0 = time.perf_counter()
+                if self.kloop_enabled:
+                    assert self._partial_acc_uma is not None
+                    self.vulkan_kernel(*vk_call_args, self._partial_acc_uma.vk_tensor, cpu_tiles, gpu_tiles, completed_k)
+                else:
+                    self.vulkan_kernel(*vk_call_args, cpu_tiles, gpu_tiles)
+                sync_vulkan_uma(self.vulkan_device_id)
+                t_vk1 = time.perf_counter()
+                vk_kernel_ms = (t_vk1 - t_vk0) * 1000.0
+            else:
+                if not use_prestaged:
+                    vk_upload_ms = self._upload_inputs_to_vulkan(full_args)
+                else:
+                    self._ensure_vk_tensors(full_args)
+                    self._ensure_partial_acc_staging()
+
+                if self.kloop_enabled and completed_k > 0:
+                    assert self.reduction_info is not None
+                    t_up0 = time.perf_counter()
+                    tvm.runtime._ffi_api.TVMTensorCopyFromBytes(
+                        self._partial_acc_vk,
+                        ctypes.c_void_p(self._partial_acc_cpu.data_ptr()),
+                        self.reduction_info.acc_bytes,
+                    )
+                    self.vulkan_device.sync()
+                    vk_upload_ms += (time.perf_counter() - t_up0) * 1000.0
+
+                vk_call_args = [
+                    full_args[idx] if kparam.is_scalar() else self._vk_tensors[idx] for idx, kparam in enumerate(self._orig_params)
+                ]
+
+                t_vk0 = time.perf_counter()
+                if self.kloop_enabled:
+                    self.vulkan_kernel(*vk_call_args, self._partial_acc_vk, cpu_tiles, gpu_tiles, completed_k)
+                else:
+                    self.vulkan_kernel(*vk_call_args, cpu_tiles, gpu_tiles)
+                self.vulkan_device.sync()
+                t_vk1 = time.perf_counter()
+                vk_kernel_ms = (t_vk1 - t_vk0) * 1000.0
+
+                t_cb0 = time.perf_counter()
+                for spec in self.grid_info.output_specs:
+                    self._copyback_output_tail(
+                        spec=spec,
+                        cpu_tensor=full_args[spec.param_idx],
+                        vk_tensor=self._vk_tensors[spec.param_idx],
+                        k=cpu_tiles,
+                        total_tiles=total_tiles,
+                    )
+                self.vulkan_device.sync()
+                t_cb1 = time.perf_counter()
+                vk_copyback_ms = (t_cb1 - t_cb0) * 1000.0
+
+            gpu_busy_now = gpu_busy or (gpu_busy_flag is not None and int(gpu_busy_flag[0].item()) != 0)
+            if policy is not None and active_model is not None and policy.enable_online_gpu_ema and not gpu_busy_now:
+                done_steps = cpu_tiles * total_k_steps + completed_k
+                rem_frac = max(0.0, float(self.total_steps - done_steps)) / float(self.total_steps)
+                active_model.update_gpu_observation(rem_frac, vk_upload_ms + vk_kernel_ms + vk_copyback_ms)
+
+        for idx, ext_out in external_outputs:
+            ext_out.copy_(full_args[idx])
+
+        if bypass_reason is not None:
+            trigger_reason = bypass_reason
+        elif telemetry is not None:
+            trigger_reason = telemetry.trigger_reason
+        elif preempt_flag is not None and preempted:
+            trigger_reason = "external_flag"
+        elif (tile_split is not None or k_split is not None) and preempted:
+            trigger_reason = "manual_split"
+        else:
+            trigger_reason = "none"
+
+        total_ms = (time.perf_counter() - t_total0) * 1000.0
+        return HandoffResult(
+            outputs=outputs,
+            cpu_tiles=cpu_tiles,
+            gpu_tiles=gpu_tiles,
+            total_tiles=total_tiles,
+            preempted=preempted,
+            cpu_ms=cpu_ms,
+            vk_upload_ms=vk_upload_ms,
+            vk_kernel_ms=vk_kernel_ms,
+            vk_copyback_ms=vk_copyback_ms,
+            total_ms=total_ms,
+            completed_k=completed_k,
+            total_k_steps=total_k_steps,
+            zero_copy_uma=bool(use_uma),
+            trigger_reason=trigger_reason,
+            trigger_time_ms=telemetry.trigger_time_ms if telemetry is not None else 0.0,
+            observed_cpu_rate=telemetry.observed_rate if telemetry is not None else 0.0,
+            peak_slowdown=telemetry.peak_slowdown if telemetry is not None else 1.0,
+            est_cpu_rem_ms=telemetry.est_cpu_rem_ms if telemetry is not None else 0.0,
+            est_vk_rem_ms=telemetry.est_vk_rem_ms if telemetry is not None else 0.0,
+            monitor_polls=telemetry.poll_count if telemetry is not None else 0,
+        )
+
+
+def compile_preemptive_tile_handoff(
+    func: tirx.PrimFunc,
+    out_idx: Sequence[int] | int | None = None,
+    cpu_target: TargetLike = "c",
+    cpu_execution_backend: Literal["auto", "tvm_ffi", "cython"] = "cython",
+    cpu_compile_flags: list[str] | str | None = None,
+    vulkan_target: TargetLike = "vulkan",
+    vulkan_pass_configs: dict[str, Any] | None = None,
+    vulkan_device_id: int = 0,
+    enable_kloop_handoff: bool | Literal["auto"] = False,
+    k_check_stride: int = 1,
+    progress_stride: int = 1,
+) -> PreemptiveTileHandoffExecutor:
+    """Compile a single-source ``T.Kernel`` PrimFunc into a preemptible CPU + Vulkan handoff executor."""
+    grid_info = inspect_kernel_grid(func, out_idx=out_idx)
+    reduction_info = inspect_reduction_loop(func)
+
+    if enable_kloop_handoff == "auto":
+        use_kloop = reduction_info is not None and grid_info.total_tiles <= 64
+    elif isinstance(enable_kloop_handoff, bool):
+        use_kloop = enable_kloop_handoff
+    else:
+        raise ValueError(f"enable_kloop_handoff must be bool or 'auto', got {enable_kloop_handoff!r}")
+
+    if use_kloop:
+        if reduction_info is None:
+            raise ValueError("enable_kloop_handoff=True requested, but no interruptible K-reduction loop was found")
+        cpu_func = make_cpu_kloop_preemptible_prim_func(
+            func,
+            k_check_stride=k_check_stride,
+            progress_stride=progress_stride,
+        )
+        vk_func = make_vulkan_kloop_offset_prim_func(func)
+    else:
+        cpu_func = make_cpu_preemptible_prim_func(func)
+        vk_func = make_vulkan_offset_prim_func(func)
+
+    cpu_kernel = tilelang.compile(
+        cpu_func,
+        out_idx=None,
+        target=cpu_target,
+        execution_backend=cpu_execution_backend,
+        compile_flags=cpu_compile_flags,
+    )
+    vk_kernel = tilelang.compile(
+        vk_func,
+        out_idx=None,
+        target=vulkan_target,
+        execution_backend="tvm_ffi",
+        pass_configs=vulkan_pass_configs,
+    )
+    return PreemptiveTileHandoffExecutor(
+        orig_func=func,
+        grid_info=grid_info,
+        cpu_kernel=cpu_kernel,
+        vulkan_kernel=vk_kernel,
+        vulkan_device_id=vulkan_device_id,
+        reduction_info=reduction_info,
+        kloop_enabled=use_kloop,
+        k_check_stride=k_check_stride,
+        progress_stride=progress_stride,
+    )

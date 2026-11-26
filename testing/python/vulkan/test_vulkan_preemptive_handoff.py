@@ -12,8 +12,12 @@ import tilelang
 from tilelang import tvm
 from tilelang.backend.target import determine_target
 from tilelang.handoff import (
+    AdaptiveHandoffPolicy,
+    HandoffCostModel,
+    HandoffMonitorHandle,
     alloc_uma_tensor_pair,
     compile_preemptive_tile_handoff,
+    has_native_handoff_monitor,
     inspect_kernel_grid,
     inspect_reduction_loop,
     make_cpu_kloop_preemptible_prim_func,
@@ -23,6 +27,7 @@ from tilelang.handoff import (
     query_vulkan_uma_support,
     sync_vulkan_uma,
 )
+import tilelang.handoff.tile_handoff as tile_handoff_compat
 import tilelang.language as T
 import tilelang.testing
 
@@ -418,6 +423,286 @@ def test_live_kloop_preemption_single_tile_gemm():
     assert res.vk_upload_ms == 0.0
     assert res.vk_copyback_ms == 0.0
     torch.testing.assert_close(res.output.float(), ref.float(), rtol=1e-2, atol=2e-2)
+
+
+def test_module_reexports_backwards_compatibility():
+    expected = [
+        "AdaptiveHandoffPolicy",
+        "HandoffCostModel",
+        "HandoffResult",
+        "KernelGridInfo",
+        "MonitorTelemetry",
+        "OutputTileSpec",
+        "PreemptiveTileHandoffExecutor",
+        "ReductionLoopInfo",
+        "compile_preemptive_tile_handoff",
+        "has_native_handoff_monitor",
+        "inspect_kernel_grid",
+        "inspect_reduction_loop",
+        "make_cpu_kloop_preemptible_prim_func",
+        "make_cpu_preemptible_prim_func",
+        "make_vulkan_kloop_offset_prim_func",
+        "make_vulkan_offset_prim_func",
+    ]
+    import tilelang.handoff as handoff_pkg
+
+    for name in expected:
+        assert hasattr(tile_handoff_compat, name), f"Missing {name} on tilelang.handoff.tile_handoff"
+        assert hasattr(handoff_pkg, name), f"Missing {name} on tilelang.handoff"
+        assert getattr(tile_handoff_compat, name) is getattr(handoff_pkg, name)
+
+
+@tilelang.testing.requires_vulkan
+def test_kloop_live_progress_and_stride_codegen():
+    M, N, K = 64, 256, 1024
+    torch.manual_seed(0)
+    scale = 1.0 / math.sqrt(K)
+    A = (torch.randn((M, K), dtype=torch.float32) * scale).to(torch.float16)
+    B = (torch.randn((K, N), dtype=torch.float32) * scale).to(torch.float16)
+    ref = (A.float() @ B.float()).to(torch.float16)
+
+    gemm = _make_gemm_kernel(M, N, K, block_M=64, block_N=64, block_K=32, dtype="float16", accum_dtype="float32")
+    cpu_stride_func = make_cpu_kloop_preemptible_prim_func(gemm, k_check_stride=4, progress_stride=4)
+    cpu_kernel = tilelang.compile(cpu_stride_func, out_idx=None, target="c", execution_backend="cython")
+    src = cpu_kernel.get_kernel_source()
+    assert "(volatile int64_t*)progress_steps" in src
+    assert "% 4" in src
+    assert "condval" not in src
+
+    executor = compile_preemptive_tile_handoff(
+        gemm,
+        enable_kloop_handoff=True,
+        k_check_stride=4,
+        progress_stride=4,
+    )
+    uma_args = executor.prepare_uma(A, B)
+    for ts, ks in [(0, 0), (0, 5), (1, 13), (4, 0)]:
+        res = executor.run(*uma_args, tile_split=ts, k_split=ks, use_uma=True)
+        assert res.cpu_tiles == ts
+        assert res.completed_k == ks
+        assert res.gpu_tiles == 4 - ts
+        torch.testing.assert_close(res.output.float(), ref.float(), rtol=1e-2, atol=2e-2)
+
+
+def test_native_handoff_monitor_deadline_and_early_stop():
+    assert has_native_handoff_monitor() is True
+
+    flag = torch.zeros((1,), dtype=torch.int32, device="cpu")
+    deadline_policy = AdaptiveHandoffPolicy(mode="deadline", deadline_ms=3.0, use_native_monitor=True)
+    handle = HandoffMonitorHandle(
+        flag_tensor=flag,
+        progress_tensor=None,
+        gpu_busy_flag=None,
+        policy=deadline_policy,
+        cost_model=None,
+        total_steps=100,
+        progress_stride=1,
+    )
+    t0 = time.perf_counter()
+    while int(flag[0].item()) == 0 and (time.perf_counter() - t0) < 0.1:
+        time.sleep(0.0005)
+    tel = handle.stop()
+    assert int(flag[0].item()) == 1
+    assert tel.triggered is True
+    assert tel.trigger_reason == "deadline"
+    assert 1.0 <= tel.trigger_time_ms <= 20.0
+
+    flag2 = torch.zeros((1,), dtype=torch.int32, device="cpu")
+    long_policy = AdaptiveHandoffPolicy(mode="deadline", deadline_ms=500.0, use_native_monitor=True)
+    handle2 = HandoffMonitorHandle(
+        flag_tensor=flag2,
+        progress_tensor=None,
+        gpu_busy_flag=None,
+        policy=long_policy,
+        cost_model=None,
+        total_steps=100,
+        progress_stride=1,
+    )
+    time.sleep(0.002)
+    stop_t0 = time.perf_counter()
+    tel2 = handle2.stop()
+    stop_ms = (time.perf_counter() - stop_t0) * 1000.0
+    assert stop_ms < 25.0
+    assert int(flag2[0].item()) == 0
+    assert tel2.triggered is False
+
+
+@tilelang.testing.requires_vulkan
+def test_adaptive_cost_model_and_guards():
+    M, N, K = 64, 256, 1024
+    torch.manual_seed(0)
+    scale = 1.0 / math.sqrt(K)
+    A = (torch.randn((M, K), dtype=torch.float32) * scale).to(torch.float16)
+    B = (torch.randn((K, N), dtype=torch.float32) * scale).to(torch.float16)
+    ref = (A.float() @ B.float()).to(torch.float16)
+
+    gemm = _make_gemm_kernel(M, N, K, block_M=64, block_N=64, block_K=32, dtype="float16", accum_dtype="float32")
+    executor = compile_preemptive_tile_handoff(gemm, enable_kloop_handoff=True)
+    uma_args = executor.prepare_uma(A, B)
+
+    model_uma = executor.calibrate(*uma_args, use_uma=True)
+    assert model_uma.mode == "uma"
+    assert model_uma.total_steps == 128
+    assert model_uma.cpu_base_ms > 0.0
+    assert model_uma.vk_fixed_ms >= 0.0
+    assert model_uma.vk_full_ms > 0.0
+    assert executor.get_cost_model("uma") is model_uma
+
+    model_uma.update_gpu_observation(0.5, model_uma.vk_fixed_ms + 2.0 * model_uma.vk_full_ms * 0.5)
+    assert model_uma.num_gpu_observations == 1
+    assert model_uma.gpu_slowdown_ema > 1.0
+
+    # Unit profitability checks
+    synth = HandoffCostModel(total_steps=100, cpu_base_ms=20.0, vk_fixed_ms=1.0, vk_full_ms=3.0, mode="uma")
+    assert synth.is_handoff_profitable(80, min_savings_ms=0.5, min_remaining_fraction=0.02) is True
+    assert synth.is_handoff_profitable(1, min_savings_ms=0.5, min_remaining_fraction=0.02) is False
+    assert synth.is_handoff_profitable(10, observed_rate=10.0, min_savings_ms=0.5, min_remaining_fraction=0.02) is False
+
+    # Small-op pre-launch bypass
+    small_model = HandoffCostModel(total_steps=128, cpu_base_ms=0.3, vk_fixed_ms=1.5, vk_full_ms=0.5, mode="uma")
+    res_small = executor.run(
+        *uma_args,
+        use_uma=True,
+        policy=AdaptiveHandoffPolicy(mode="sla", sla_ms=0.2, min_cpu_ms_for_handoff=1.0),
+        cost_model=small_model,
+    )
+    assert res_small.preempted is False
+    assert res_small.trigger_reason == "bypass_small_op"
+    assert res_small.monitor_polls == 0
+    torch.testing.assert_close(res_small.output.float(), ref.float(), rtol=1e-2, atol=2e-2)
+
+    # Static gpu_busy bypass
+    res_busy = executor.run(
+        *uma_args,
+        use_uma=True,
+        policy=AdaptiveHandoffPolicy(mode="sla", sla_ms=0.1),
+        cost_model=model_uma,
+        gpu_busy=True,
+    )
+    assert res_busy.preempted is False
+    assert res_busy.trigger_reason == "bypass_gpu_busy"
+    assert res_busy.monitor_polls == 0
+    torch.testing.assert_close(res_busy.output.float(), ref.float(), rtol=1e-2, atol=2e-2)
+
+    # Live gpu_busy_flag suppression inside native monitor
+    M2, N2, K2 = 64, 64, 32768
+    A2 = (torch.randn((M2, K2), dtype=torch.float32) * (1.0 / math.sqrt(K2))).to(torch.float16)
+    B2 = (torch.randn((K2, N2), dtype=torch.float32) * (1.0 / math.sqrt(K2))).to(torch.float16)
+    ref2 = (A2.float() @ B2.float()).to(torch.float16)
+    deep_gemm = _make_gemm_kernel(M2, N2, K2, block_M=64, block_N=64, block_K=32, dtype="float16", accum_dtype="float32")
+    deep_exec = compile_preemptive_tile_handoff(deep_gemm, enable_kloop_handoff=True)
+    deep_uma = deep_exec.prepare_uma(A2, B2)
+    deep_model = deep_exec.calibrate(*deep_uma, use_uma=True)
+    busy_flag = torch.ones((1,), dtype=torch.int32, device="cpu")
+    res_suppressed = deep_exec.run(
+        *deep_uma,
+        use_uma=True,
+        policy=AdaptiveHandoffPolicy(mode="sla", sla_ms=1.5, warmup_observe_ms=0.5, poll_interval_ms=0.5),
+        cost_model=deep_model,
+        gpu_busy_flag=busy_flag,
+    )
+    assert res_suppressed.preempted is False
+    assert res_suppressed.trigger_reason == "suppressed_gpu_busy"
+    assert res_suppressed.monitor_polls >= 1
+    torch.testing.assert_close(res_suppressed.output.float(), ref2.float(), rtol=1e-2, atol=2e-2)
+
+
+@tilelang.testing.requires_vulkan
+def test_adaptive_policies_skinny_gemm_end_to_end():
+    M, N, K = 64, 64, 65536
+    torch.manual_seed(0)
+    scale = 1.0 / math.sqrt(K)
+    A = (torch.randn((M, K), dtype=torch.float32) * scale).to(torch.float16)
+    B = (torch.randn((K, N), dtype=torch.float32) * scale).to(torch.float16)
+    ref = (A.float() @ B.float()).to(torch.float16)
+
+    gemm = _make_gemm_kernel(M, N, K, block_M=64, block_N=64, block_K=32, dtype="float16", accum_dtype="float32")
+    executor = compile_preemptive_tile_handoff(
+        gemm,
+        enable_kloop_handoff=True,
+        k_check_stride=2,
+        progress_stride=2,
+    )
+    uma_args = executor.prepare_uma(A, B)
+    real_model = executor.calibrate(*uma_args, use_uma=True)
+
+    # 1. Healthy uncontended CPU with slowdown policy -> completes on CPU without preemption
+    res_clean = executor.run(
+        *uma_args,
+        use_uma=True,
+        policy=AdaptiveHandoffPolicy(
+            mode="slowdown",
+            slowdown_threshold=1.6,
+            consecutive_slow_polls=3,
+            stall_threshold_ms=5.0,
+            warmup_observe_ms=1.0,
+            poll_interval_ms=0.5,
+        ),
+        cost_model=real_model,
+    )
+    assert res_clean.preempted is False
+    assert res_clean.cpu_tiles == 1
+    assert res_clean.gpu_tiles == 0
+    assert res_clean.trigger_reason == "none"
+    torch.testing.assert_close(res_clean.output.float(), ref.float(), rtol=1e-2, atol=2e-2)
+
+    # 2. Tight SLA policy -> native monitor fires mid-K-loop and GPU finishes via UMA
+    res_sla = executor.run(
+        *uma_args,
+        use_uma=True,
+        policy=AdaptiveHandoffPolicy(mode="sla", sla_ms=3.0, warmup_observe_ms=0.5, poll_interval_ms=0.5),
+        cost_model=real_model,
+    )
+    assert res_sla.preempted is True
+    assert res_sla.trigger_reason == "sla_violation"
+    assert res_sla.cpu_tiles == 0
+    assert 0 < res_sla.completed_k < 2048
+    assert res_sla.vk_upload_ms == 0.0
+    assert res_sla.vk_copyback_ms == 0.0
+    torch.testing.assert_close(res_sla.output.float(), ref.float(), rtol=1e-2, atol=2e-2)
+
+    # 3. Simulated slowdown (baseline calibrated 4x faster than actual execution)
+    fast_baseline_model = HandoffCostModel(
+        total_steps=real_model.total_steps,
+        cpu_base_ms=max(0.5, real_model.cpu_base_ms / 4.0),
+        vk_fixed_ms=real_model.vk_fixed_ms,
+        vk_full_ms=real_model.vk_full_ms,
+        mode="uma",
+    )
+    res_slow = executor.run(
+        *uma_args,
+        use_uma=True,
+        policy=AdaptiveHandoffPolicy(
+            mode="slowdown",
+            slowdown_threshold=1.5,
+            consecutive_slow_polls=2,
+            warmup_observe_ms=0.5,
+            poll_interval_ms=0.5,
+        ),
+        cost_model=fast_baseline_model,
+    )
+    assert res_slow.preempted is True
+    assert res_slow.trigger_reason in ("slowdown", "stall")
+    assert 0 < res_slow.completed_k < 2048
+    torch.testing.assert_close(res_slow.output.float(), ref.float(), rtol=1e-2, atol=2e-2)
+
+    # 4. Break-even guard suppresses handoff when Vulkan cost exceeds remaining CPU work
+    slow_vk_model = HandoffCostModel(
+        total_steps=real_model.total_steps,
+        cpu_base_ms=real_model.cpu_base_ms,
+        vk_fixed_ms=200.0,
+        vk_full_ms=100.0,
+        mode="uma",
+    )
+    res_guard = executor.run(
+        *uma_args,
+        use_uma=True,
+        policy=AdaptiveHandoffPolicy(mode="sla", sla_ms=1.0, warmup_observe_ms=0.5, poll_interval_ms=0.5),
+        cost_model=slow_vk_model,
+    )
+    assert res_guard.preempted is False
+    assert res_guard.trigger_reason == "suppressed_break_even"
+    torch.testing.assert_close(res_guard.output.float(), ref.float(), rtol=1e-2, atol=2e-2)
 
 
 if __name__ == "__main__":
