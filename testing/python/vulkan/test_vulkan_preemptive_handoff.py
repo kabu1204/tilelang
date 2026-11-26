@@ -2,6 +2,7 @@
 
 import ctypes
 import math
+import statistics
 import threading
 import time
 
@@ -913,6 +914,172 @@ def test_multicore_auto_threads_and_validation():
     B = torch.zeros((K, N), dtype=torch.float16)
     with pytest.raises(ValueError, match="num_cpu_threads"):
         ex_clamped.run(A, B, num_cpu_threads=5)
+
+
+def test_native_monitor_high_precision_deadline():
+    assert has_native_handoff_monitor()
+    flag = torch.zeros((1,), dtype=torch.int32, device="cpu")
+    for deadline in (1.0, 2.0, 5.0):
+        errs = []
+        for _ in range(5):
+            flag[0] = 0
+            handle = HandoffMonitorHandle(
+                flag_tensor=flag,
+                progress_tensor=None,
+                gpu_busy_flag=None,
+                policy=AdaptiveHandoffPolicy(mode="deadline", deadline_ms=deadline, use_native_monitor=True),
+                cost_model=None,
+                total_steps=1,
+                progress_stride=1,
+            )
+            while int(flag[0].item()) == 0:
+                pass
+            tel = handle.stop()
+            assert tel.triggered is True
+            assert tel.trigger_reason == "deadline"
+            errs.append(tel.trigger_time_ms - deadline)
+        assert 0.0 <= statistics.median(errs) < 0.25
+
+
+@tilelang.testing.requires_vulkan
+def test_vulkan_zero_work_warmup_untouched_output():
+    M, N, K = 256, 256, 256
+    torch.manual_seed(0)
+    scale = 1.0 / math.sqrt(K)
+    A = (torch.randn((M, K), dtype=torch.float32) * scale).to(torch.float16)
+    B = (torch.randn((K, N), dtype=torch.float32) * scale).to(torch.float16)
+    ref = (A.float() @ B.float()).to(torch.float16)
+
+    gemm = _make_gemm_kernel(M, N, K, block_M=64, block_N=64, block_K=32, dtype="float16", accum_dtype="float32")
+    ex_outer = compile_preemptive_tile_handoff(gemm, num_cpu_threads=4)
+    uma_args = ex_outer.prepare_uma(A, B, warmup_vulkan=False)
+    assert ex_outer._vulkan_warmed_up is False
+    uma_args[2].fill_(42.0)
+
+    warmup_ms = ex_outer.warmup_vulkan(use_uma=True, force=True)
+    assert warmup_ms >= 0.0
+    assert ex_outer._vulkan_warmed_up is True
+    assert bool((uma_args[2] == 42.0).all().item()) is True
+
+    res = ex_outer.run(*uma_args, tile_split=4, use_uma=True)
+    torch.testing.assert_close(res.output.float(), ref.float(), rtol=1e-2, atol=2e-2)
+
+    # Also verify 0-work warmup on multi-core K-loop kernel and default prepare_uma warmup.
+    Mk, Nk, Kk = 128, 256, 4096
+    scale_k = 1.0 / math.sqrt(Kk)
+    Ak = (torch.randn((Mk, Kk), dtype=torch.float32) * scale_k).to(torch.float16)
+    Bk = (torch.randn((Kk, Nk), dtype=torch.float32) * scale_k).to(torch.float16)
+    ref_k = (Ak.float() @ Bk.float()).to(torch.float16)
+    gk = _make_gemm_kernel(Mk, Nk, Kk, block_M=64, block_N=64, block_K=32, dtype="float16", accum_dtype="float32")
+    ex_k = compile_preemptive_tile_handoff(gk, enable_kloop_handoff=True, num_cpu_threads=4, k_check_stride=8, progress_stride=8)
+    uma_k = ex_k.prepare_uma(Ak, Bk)
+    assert ex_k._vulkan_warmed_up is True
+    uma_k[2].fill_(17.0)
+    ex_k.warmup_vulkan(use_uma=True, force=True)
+    assert bool((uma_k[2] == 17.0).all().item()) is True
+    res_k = ex_k.run(*uma_k, tile_split=1, k_split=32, use_uma=True)
+    torch.testing.assert_close(res_k.output.float(), ref_k.float(), rtol=1e-2, atol=2e-2)
+
+
+@tilelang.testing.requires_vulkan
+def test_gil_free_overlapped_outer_tile_handoff_uma_and_staging():
+    M, N, K = 1024, 1024, 1024
+    torch.manual_seed(0)
+    scale = 1.0 / math.sqrt(K)
+    A = (torch.randn((M, K), dtype=torch.float32) * scale).to(torch.float16)
+    B = (torch.randn((K, N), dtype=torch.float32) * scale).to(torch.float16)
+    ref = (A.float() @ B.float()).to(torch.float16)
+
+    gemm = _make_gemm_kernel(M, N, K, block_M=64, block_N=64, block_K=32, dtype="float16", accum_dtype="float32")
+    executor = compile_preemptive_tile_handoff(gemm, num_cpu_threads=4)
+    uma_args = executor.prepare_uma(A, B)
+
+    # 1. UMA overlapped vs sequential
+    res_uma_ovl = executor.run(*uma_args, preempt_after_ms=1.5, use_uma=True, overlap_gpu=True)
+    assert res_uma_ovl.preempted is True
+    assert res_uma_ovl.overlapped_gpu is True
+    assert res_uma_ovl.cpu_tiles + res_uma_ovl.gpu_tiles == 256
+    torch.testing.assert_close(res_uma_ovl.output.float(), ref.float(), rtol=1e-2, atol=2e-2)
+
+    res_uma_seq = executor.run(*uma_args, preempt_after_ms=1.5, use_uma=True, overlap_gpu=False)
+    assert res_uma_seq.preempted is True
+    assert res_uma_seq.overlapped_gpu is False
+    assert res_uma_seq.cpu_tiles + res_uma_seq.gpu_tiles == 256
+    torch.testing.assert_close(res_uma_seq.output.float(), ref.float(), rtol=1e-2, atol=2e-2)
+
+    # 2. Staging (on-demand upload + GPU launch overlapped) and Prestaged
+    res_st_ovl = executor.run(A, B, preempt_after_ms=1.5, overlap_gpu=True)
+    assert res_st_ovl.preempted is True
+    assert res_st_ovl.overlapped_gpu is True
+    assert res_st_ovl.cpu_tiles + res_st_ovl.gpu_tiles == 256
+    torch.testing.assert_close(res_st_ovl.output.float(), ref.float(), rtol=1e-2, atol=2e-2)
+
+    executor.prestage(A, B)
+    res_pre_ovl = executor.run(A, B, preempt_after_ms=1.5, use_prestaged=True, overlap_gpu=True)
+    assert res_pre_ovl.preempted is True
+    assert res_pre_ovl.overlapped_gpu is True
+    assert res_pre_ovl.vk_upload_ms == 0.0
+    assert res_pre_ovl.cpu_tiles + res_pre_ovl.gpu_tiles == 256
+    torch.testing.assert_close(res_pre_ovl.output.float(), ref.float(), rtol=1e-2, atol=2e-2)
+
+    # 3. GIL-free overlapped handoff under active Python GIL saturation
+    stop_gil = threading.Event()
+
+    def _gil_hog():
+        acc = 0
+        while not stop_gil.is_set():
+            acc = (acc + sum(range(20000))) & 0xFFFF
+
+    hog_thread = threading.Thread(target=_gil_hog, daemon=True)
+    hog_thread.start()
+    try:
+        res_gil = executor.run(*uma_args, preempt_after_ms=1.5, use_uma=True, overlap_gpu=True)
+        assert res_gil.preempted is True
+        assert res_gil.overlapped_gpu is True
+        assert res_gil.cpu_tiles + res_gil.gpu_tiles == 256
+        torch.testing.assert_close(res_gil.output.float(), ref.float(), rtol=1e-2, atol=2e-2)
+    finally:
+        stop_gil.set()
+        hog_thread.join(timeout=2.0)
+
+    # 4. Fast completion before deadline -> monitor cancelled cleanly, no GPU overlap
+    Mf, Nf, Kf = 256, 256, 256
+    Af = torch.randn((Mf, Kf), dtype=torch.float16) * (1.0 / math.sqrt(Kf))
+    Bf = torch.randn((Kf, Nf), dtype=torch.float16) * (1.0 / math.sqrt(Kf))
+    ref_f = (Af.float() @ Bf.float()).to(torch.float16)
+    gf = _make_gemm_kernel(Mf, Nf, Kf, block_M=64, block_N=64, block_K=32, dtype="float16", accum_dtype="float32")
+    ex_fast = compile_preemptive_tile_handoff(gf, num_cpu_threads=4)
+    uma_f = ex_fast.prepare_uma(Af, Bf)
+    res_fast = ex_fast.run(*uma_f, preempt_after_ms=50.0, use_uma=True, overlap_gpu=True)
+    assert res_fast.preempted is False
+    assert res_fast.overlapped_gpu is False
+    assert res_fast.cpu_tiles == 16
+    torch.testing.assert_close(res_fast.output.float(), ref_f.float(), rtol=1e-2, atol=2e-2)
+
+
+@tilelang.testing.requires_vulkan
+def test_gil_free_kloop_staging_preupload_overlap():
+    M, N, K = 128, 256, 16384
+    torch.manual_seed(0)
+    scale = 1.0 / math.sqrt(K)
+    A = (torch.randn((M, K), dtype=torch.float32) * scale).to(torch.float16)
+    B = (torch.randn((K, N), dtype=torch.float32) * scale).to(torch.float16)
+    ref = (A.float() @ B.float()).to(torch.float16)
+
+    gemm = _make_gemm_kernel(M, N, K, block_M=64, block_N=64, block_K=32, dtype="float16", accum_dtype="float32")
+    executor = compile_preemptive_tile_handoff(
+        gemm,
+        enable_kloop_handoff=True,
+        num_cpu_threads=4,
+        k_check_stride=8,
+        progress_stride=8,
+    )
+    res = executor.run(A, B, preempt_after_ms=1.5, use_uma=False, use_prestaged=False, overlap_gpu=True)
+    assert res.preempted is True
+    assert res.overlapped_gpu is True
+    assert res.partial_tiles_resumed >= 1
+    assert res.cpu_tiles + res.gpu_tiles == 8
+    torch.testing.assert_close(res.output.float(), ref.float(), rtol=1e-2, atol=2e-2)
 
 
 if __name__ == "__main__":

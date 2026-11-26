@@ -35,6 +35,10 @@ def _atomic_load_i32(buf: tirx.Buffer) -> tirx.PrimExpr:
     return tirx.call_extern("int32", "tl_atomic_load_i32", _address_of_elem0(buf))
 
 
+def _atomic_claim_tile_i32(buf: tirx.Buffer, tile_end: tirx.PrimExpr) -> tirx.PrimExpr:
+    return tirx.call_extern("int32", "tl_atomic_claim_tile_i32", _address_of_elem0(buf), _cast_if_needed("int32", tile_end))
+
+
 def _make_grid_coord_binds(
     axes: list[_GridAxis],
     pid_var: tirx.Var,
@@ -635,7 +639,7 @@ def make_cpu_multicore_preemptible_prim_func(func: tirx.PrimFunc) -> tirx.PrimFu
     guarded_tile_stmt = _build_guarded_linear_tile_stmt(parsed, pid_var, total_tiles)
 
     steal_and_run = tirx.IfThenElse(
-        pid_var >= tile_end,
+        pid_var < zero,
         tirx.BufferStore(stop_loop_buf, one, [zero]),
         tirx.SeqStmt(
             [
@@ -646,7 +650,7 @@ def make_cpu_multicore_preemptible_prim_func(func: tirx.PrimFunc) -> tirx.PrimFu
     )
     while_body = tirx.SeqStmt(
         [
-            tirx.BufferStore(pid_slot_buf, _atomic_fetch_add_i32(next_tile_buf, one), [zero]),
+            tirx.BufferStore(pid_slot_buf, _atomic_claim_tile_i32(next_tile_buf, tile_end), [zero]),
             tirx.Bind(pid_var, tirx.BufferLoad(pid_slot_buf, [zero])),
             steal_and_run,
         ]
@@ -852,13 +856,13 @@ def make_cpu_kloop_multicore_preemptible_prim_func(
         ]
     )
     steal_and_run = tirx.IfThenElse(
-        tirx.Or(pid_var >= tile_end, tirx.Or(pid_var < zero, pid_var >= gt_imm)),
+        tirx.Or(pid_var < zero, pid_var >= gt_imm),
         tirx.BufferStore(stop_loop_buf, one, [zero]),
         active_tile_stmt,
     )
     outer_while_body = tirx.SeqStmt(
         [
-            tirx.BufferStore(pid_slot_buf, _atomic_fetch_add_i32(next_tile_buf, one), [zero]),
+            tirx.BufferStore(pid_slot_buf, _atomic_claim_tile_i32(next_tile_buf, tile_end), [zero]),
             tirx.Bind(pid_var, tirx.BufferLoad(pid_slot_buf, [zero])),
             steal_and_run,
         ]

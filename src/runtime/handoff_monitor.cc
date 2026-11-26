@@ -1,23 +1,29 @@
 /*!
  * \file runtime/handoff_monitor.cc
- * \brief GIL-free native C++ monitor/watchdog for adaptive CPU->Vulkan handoff.
+ * \brief GIL-free native C++ monitor/watchdog with precise timing and C++ GPU
+ *        overlap launch for adaptive CPU->Vulkan handoff.
  */
 
+#include <tvm/ffi/container/array.h>
 #include <tvm/ffi/container/map.h>
 #include <tvm/ffi/error.h>
+#include <tvm/ffi/function.h>
 #include <tvm/ffi/reflection/registry.h>
+#include <tvm/runtime/device_api.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #if defined(__APPLE__)
 #include <pthread/qos.h>
@@ -28,6 +34,19 @@ namespace tl {
 namespace handoff {
 
 namespace {
+
+constexpr int32_t kNextTileStopBit = 0x40000000;
+constexpr int32_t kNextTileMask = 0x3FFFFFFF;
+
+inline void CpuRelax() {
+#if defined(__aarch64__) || defined(_M_ARM64)
+  asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(_M_X64)
+  __builtin_ia32_pause();
+#else
+  std::this_thread::yield();
+#endif
+}
 
 inline int32_t LoadVolatileInt32(const volatile int32_t *ptr) {
 #if defined(__GNUC__) || defined(__clang__)
@@ -58,6 +77,19 @@ inline void StoreVolatileInt32(volatile int32_t *ptr, int32_t val) {
 #endif
 }
 
+inline int32_t AtomicFreezeNextTile(int32_t *ptr, int32_t cpu_tile_end) {
+#if defined(__GNUC__) || defined(__clang__)
+  const int32_t prev =
+      __atomic_fetch_or(ptr, kNextTileStopBit, __ATOMIC_ACQ_REL);
+  return std::min(prev & kNextTileMask, cpu_tile_end);
+#else
+  auto *atom = reinterpret_cast<std::atomic<int32_t> *>(ptr);
+  const int32_t prev =
+      atom->fetch_or(kNextTileStopBit, std::memory_order_acq_rel);
+  return std::min(prev & kNextTileMask, cpu_tile_end);
+#endif
+}
+
 struct MonitorConfig {
   volatile int32_t *flag_ptr{nullptr};
   const volatile void *progress_ptr{nullptr};
@@ -81,6 +113,18 @@ struct MonitorConfig {
   double stall_threshold_ms{2.0};
   double min_savings_ms{0.5};
   double min_remaining_fraction{0.02};
+
+  // Optional zero-GIL C++ overlap dispatch config.
+  int32_t *next_tile_ptr{nullptr};
+  int32_t cpu_tile_end{0};
+  int32_t total_tiles{0};
+  int32_t vulkan_device_id{0};
+  std::string overlap_mode{"none"};
+  ffi::Function vk_fn{nullptr};
+  ffi::Array<ffi::Any> vk_base_args;
+  ffi::Array<ffi::Any> upload_vk_tensors;
+  ffi::Array<int64_t> upload_host_addrs;
+  ffi::Array<int64_t> upload_nbytes;
 };
 
 struct MonitorTelemetry {
@@ -92,6 +136,12 @@ struct MonitorTelemetry {
   double est_cpu_rem_ms{0.0};
   double est_vk_rem_ms{0.0};
   int64_t poll_count{0};
+  bool overlapped_gpu{false};
+  bool inputs_uploaded{false};
+  int32_t frozen_tail{-1};
+  double vk_upload_ms{0.0};
+  double vk_kernel_ms{0.0};
+  std::string overlap_error;
 };
 
 class MonitorSession {
@@ -108,7 +158,7 @@ public:
   MonitorTelemetry Stop() {
     {
       std::lock_guard<std::mutex> lock(mu_);
-      stop_requested_ = true;
+      stop_requested_.store(true, std::memory_order_release);
     }
     cv_.notify_all();
     if (worker_.joinable()) {
@@ -118,6 +168,8 @@ public:
   }
 
 private:
+  using Clock = std::chrono::steady_clock;
+
   int64_t ReadProgress_() const {
     if (cfg_.progress_ptr == nullptr || cfg_.progress_elem_bytes == 0) {
       return 0;
@@ -130,11 +182,151 @@ private:
         static_cast<const volatile int32_t *>(cfg_.progress_ptr)));
   }
 
+  // Hybrid sleep + microsecond tail-spin that eliminates macOS XNU timer
+  // coalescing overshoot while remaining cancellable by Stop().
+  bool WaitUntilPrecise_(std::unique_lock<std::mutex> &lock,
+                         Clock::time_point target_tp) {
+    constexpr auto kSpinWindow = std::chrono::microseconds(200);
+    while (!stop_requested_.load(std::memory_order_acquire)) {
+      const auto now = Clock::now();
+      if (now >= target_tp) {
+        return false;
+      }
+      const auto rem = target_tp - now;
+      if (rem <= kSpinWindow) {
+        lock.unlock();
+        while (!stop_requested_.load(std::memory_order_acquire) &&
+               Clock::now() < target_tp) {
+          CpuRelax();
+        }
+        lock.lock();
+        return stop_requested_.load(std::memory_order_acquire);
+      }
+      const auto sleep_dur =
+          std::chrono::duration_cast<Clock::duration>(rem * 65 / 100);
+      if (sleep_dur.count() <= 0) {
+        continue;
+      }
+      if (cv_.wait_until(lock, now + sleep_dur, [this]() {
+            return stop_requested_.load(std::memory_order_acquire);
+          })) {
+        return true;
+      }
+    }
+    return true;
+  }
+
+  void OnPreemptTriggered_(double trigger_ms, const std::string &reason) {
+    int32_t frozen_tail = -1;
+    if (cfg_.next_tile_ptr != nullptr) {
+      frozen_tail = AtomicFreezeNextTile(cfg_.next_tile_ptr, cfg_.cpu_tile_end);
+      telemetry_.frozen_tail = frozen_tail;
+    }
+    StoreVolatileInt32(cfg_.flag_ptr, 1);
+    telemetry_.triggered = true;
+    telemetry_.trigger_reason = reason;
+    telemetry_.trigger_time_ms = trigger_ms;
+
+    if (cfg_.overlap_mode == "none") {
+      return;
+    }
+
+    try {
+      const DLDevice vk_dev{kDLVulkan, cfg_.vulkan_device_id};
+      const bool do_upload = (cfg_.overlap_mode == "outer_staging" ||
+                              cfg_.overlap_mode == "kloop_staging_upload") &&
+                             !cfg_.upload_vk_tensors.empty();
+      const bool do_outer_vk = (cfg_.overlap_mode == "outer_uma" ||
+                                cfg_.overlap_mode == "outer_staging");
+
+      if (cfg_.overlap_mode == "kloop_staging_upload" &&
+          stop_requested_.load(std::memory_order_acquire) &&
+          cfg_.next_tile_ptr != nullptr &&
+          cfg_.cpu_tile_end >= cfg_.total_tiles &&
+          frozen_tail >= cfg_.total_tiles) {
+        return;
+      }
+
+      if (do_outer_vk) {
+        const int32_t tail_start = (frozen_tail >= 0) ? frozen_tail : 0;
+        if (tail_start >= cfg_.total_tiles) {
+          return;
+        }
+      }
+
+      if (do_upload) {
+        const auto t_up0 = Clock::now();
+        auto copy_fn =
+            ffi::Function::GetGlobalRequired("runtime.TVMTensorCopyFromBytes");
+        const size_t n = cfg_.upload_vk_tensors.size();
+        for (size_t i = 0; i < n; ++i) {
+          const int64_t nbytes = cfg_.upload_nbytes[i];
+          if (nbytes <= 0) {
+            continue;
+          }
+          const ffi::Any vk_tensor_any = cfg_.upload_vk_tensors[i];
+          void *host_ptr = reinterpret_cast<void *>(
+              static_cast<uintptr_t>(cfg_.upload_host_addrs[i]));
+          copy_fn(vk_tensor_any, host_ptr, nbytes);
+        }
+        tvm::runtime::DeviceAPI::Get(vk_dev)->StreamSync(vk_dev, nullptr);
+        telemetry_.vk_upload_ms =
+            std::chrono::duration<double, std::milli>(Clock::now() - t_up0)
+                .count();
+        telemetry_.inputs_uploaded = true;
+      }
+
+      if (do_outer_vk) {
+        const int32_t tail_start = (frozen_tail >= 0) ? frozen_tail : 0;
+        const int32_t gpu_tiles =
+            std::max<int32_t>(0, cfg_.total_tiles - tail_start);
+        if (gpu_tiles > 0 && cfg_.vk_fn.defined()) {
+          const auto t_vk0 = Clock::now();
+          std::vector<ffi::Any> hold_args;
+          hold_args.reserve(cfg_.vk_base_args.size() + 2);
+          for (size_t i = 0; i < cfg_.vk_base_args.size(); ++i) {
+            hold_args.push_back(cfg_.vk_base_args[i]);
+          }
+          hold_args.emplace_back(static_cast<int64_t>(tail_start));
+          hold_args.emplace_back(static_cast<int64_t>(gpu_tiles));
+
+          std::vector<ffi::AnyView> arg_views;
+          arg_views.reserve(hold_args.size());
+          for (const auto &arg : hold_args) {
+            arg_views.emplace_back(arg);
+          }
+
+          ffi::Any rv;
+          cfg_.vk_fn.CallPacked(
+              ffi::PackedArgs(arg_views.data(),
+                              static_cast<int32_t>(arg_views.size())),
+              &rv);
+
+          if (cfg_.overlap_mode == "outer_uma") {
+            if (auto sync_uma =
+                    ffi::Function::GetGlobal("tl.vulkan.sync_uma")) {
+              (*sync_uma)(cfg_.vulkan_device_id);
+            } else {
+              tvm::runtime::DeviceAPI::Get(vk_dev)->StreamSync(vk_dev, nullptr);
+            }
+          } else {
+            tvm::runtime::DeviceAPI::Get(vk_dev)->StreamSync(vk_dev, nullptr);
+          }
+          telemetry_.vk_kernel_ms =
+              std::chrono::duration<double, std::milli>(Clock::now() - t_vk0)
+                  .count();
+          telemetry_.overlapped_gpu = true;
+        }
+      }
+    } catch (const std::exception &e) {
+      telemetry_.overlap_error = e.what();
+    }
+  }
+
   void Run_() {
 #if defined(__APPLE__)
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
-    using Clock = std::chrono::steady_clock;
     const auto start_tp = Clock::now();
     auto elapsed_ms_since_start = [&start_tp]() -> double {
       return std::chrono::duration<double, std::milli>(Clock::now() - start_tp)
@@ -143,23 +335,20 @@ private:
 
     if (cfg_.mode == "deadline") {
       if (cfg_.deadline_ms <= 0.0) {
-        StoreVolatileInt32(cfg_.flag_ptr, 1);
-        telemetry_.triggered = true;
-        telemetry_.trigger_reason = "deadline";
-        telemetry_.trigger_time_ms = elapsed_ms_since_start();
+        OnPreemptTriggered_(elapsed_ms_since_start(), "deadline");
         return;
       }
       const auto deadline_tp =
           start_tp +
           std::chrono::duration_cast<Clock::duration>(
               std::chrono::duration<double, std::milli>(cfg_.deadline_ms));
-      std::unique_lock<std::mutex> lock(mu_);
-      if (!cv_.wait_until(lock, deadline_tp,
-                          [this] { return stop_requested_; })) {
-        StoreVolatileInt32(cfg_.flag_ptr, 1);
-        telemetry_.triggered = true;
-        telemetry_.trigger_reason = "deadline";
-        telemetry_.trigger_time_ms = elapsed_ms_since_start();
+      bool cancelled = false;
+      {
+        std::unique_lock<std::mutex> lock(mu_);
+        cancelled = WaitUntilPrecise_(lock, deadline_tp);
+      }
+      if (!cancelled) {
+        OnPreemptTriggered_(elapsed_ms_since_start(), "deadline");
       }
       return;
     }
@@ -180,6 +369,8 @@ private:
     double ewma_rate = cfg_.cpu_rate_base;
     int32_t slow_streak = 0;
     std::string suppression_reason;
+    std::string pending_trigger_reason;
+    double pending_trigger_ms = 0.0;
 
     telemetry_.observed_rate = cfg_.cpu_rate_base;
     telemetry_.peak_slowdown = 1.0;
@@ -193,8 +384,8 @@ private:
     auto next_tick = start_tp + poll_dur;
 
     std::unique_lock<std::mutex> lock(mu_);
-    while (!stop_requested_) {
-      if (cv_.wait_until(lock, next_tick, [this] { return stop_requested_; })) {
+    while (!stop_requested_.load(std::memory_order_acquire)) {
+      if (WaitUntilPrecise_(lock, next_tick)) {
         break;
       }
       const auto now = Clock::now();
@@ -318,18 +509,19 @@ private:
 
       if (policy_wants_preempt) {
         if (profitable) {
-          StoreVolatileInt32(cfg_.flag_ptr, 1);
-          telemetry_.triggered = true;
-          telemetry_.trigger_reason = candidate_reason;
-          telemetry_.trigger_time_ms = elapsed_ms;
+          pending_trigger_reason = candidate_reason;
+          pending_trigger_ms = elapsed_ms;
           break;
         }
         suppression_reason =
             gpu_busy ? "suppressed_gpu_busy" : "suppressed_break_even";
       }
     }
+    lock.unlock();
 
-    if (!telemetry_.triggered && !suppression_reason.empty()) {
+    if (!pending_trigger_reason.empty()) {
+      OnPreemptTriggered_(pending_trigger_ms, pending_trigger_reason);
+    } else if (!telemetry_.triggered && !suppression_reason.empty()) {
       telemetry_.trigger_reason = suppression_reason;
     }
   }
@@ -338,7 +530,7 @@ private:
   MonitorTelemetry telemetry_;
   std::mutex mu_;
   std::condition_variable cv_;
-  bool stop_requested_{false};
+  std::atomic<bool> stop_requested_{false};
   std::thread worker_;
 };
 
@@ -353,9 +545,63 @@ MonitorRegistry &GetMonitorRegistry() {
   return *registry;
 }
 
+void ParseOverlapConfig(const ffi::Map<ffi::String, ffi::Any> &overlap_map,
+                        MonitorConfig *cfg) {
+  if (auto opt_mode = overlap_map.Get(ffi::String("mode"))) {
+    cfg->overlap_mode = std::string(opt_mode->cast<ffi::String>());
+  }
+  TVM_FFI_CHECK(cfg->overlap_mode == "none" ||
+                    cfg->overlap_mode == "outer_uma" ||
+                    cfg->overlap_mode == "outer_staging" ||
+                    cfg->overlap_mode == "kloop_staging_upload",
+                ValueError)
+      << "Invalid handoff overlap mode: " << cfg->overlap_mode;
+
+  if (auto opt_next = overlap_map.Get(ffi::String("next_tile_addr"))) {
+    const int64_t addr = opt_next->cast<int64_t>();
+    cfg->next_tile_ptr =
+        addr != 0 ? reinterpret_cast<int32_t *>(static_cast<uintptr_t>(addr))
+                  : nullptr;
+  }
+  if (auto opt_end = overlap_map.Get(ffi::String("cpu_tile_end"))) {
+    cfg->cpu_tile_end = opt_end->cast<int32_t>();
+  }
+  if (auto opt_tot = overlap_map.Get(ffi::String("total_tiles"))) {
+    cfg->total_tiles = opt_tot->cast<int32_t>();
+  }
+  if (auto opt_dev = overlap_map.Get(ffi::String("vulkan_device_id"))) {
+    cfg->vulkan_device_id = opt_dev->cast<int32_t>();
+  }
+  if (auto opt_fn = overlap_map.Get(ffi::String("vk_fn"))) {
+    if (auto opt_real = opt_fn->try_cast<ffi::Function>()) {
+      cfg->vk_fn = *opt_real;
+    }
+  }
+  if (auto opt_args = overlap_map.Get(ffi::String("vk_base_args"))) {
+    cfg->vk_base_args = opt_args->cast<ffi::Array<ffi::Any>>();
+  }
+  if (auto opt_vk = overlap_map.Get(ffi::String("upload_vk_tensors"))) {
+    cfg->upload_vk_tensors = opt_vk->cast<ffi::Array<ffi::Any>>();
+  }
+  if (auto opt_addrs = overlap_map.Get(ffi::String("upload_host_addrs"))) {
+    cfg->upload_host_addrs = opt_addrs->cast<ffi::Array<int64_t>>();
+  }
+  if (auto opt_bytes = overlap_map.Get(ffi::String("upload_nbytes"))) {
+    cfg->upload_nbytes = opt_bytes->cast<ffi::Array<int64_t>>();
+  }
+
+  TVM_FFI_CHECK_EQ(cfg->upload_vk_tensors.size(), cfg->upload_host_addrs.size(),
+                   ValueError)
+      << "upload_vk_tensors and upload_host_addrs length mismatch";
+  TVM_FFI_CHECK_EQ(cfg->upload_vk_tensors.size(), cfg->upload_nbytes.size(),
+                   ValueError)
+      << "upload_vk_tensors and upload_nbytes length mismatch";
+}
+
 int64_t StartMonitorPacked(const ffi::PackedArgs &args) {
-  TVM_FFI_CHECK_EQ(args.size(), 22, ValueError)
-      << "tl.handoff.start_monitor expects 22 arguments, got " << args.size();
+  TVM_FFI_CHECK(args.size() == 22 || args.size() == 23, ValueError)
+      << "tl.handoff.start_monitor expects 22 or 23 arguments, got "
+      << args.size();
 
   const int64_t flag_addr = args[0].cast<int64_t>();
   const int64_t progress_addr = args[1].cast<int64_t>();
@@ -431,6 +677,11 @@ int64_t StartMonitorPacked(const ffi::PackedArgs &args) {
   cfg.min_savings_ms = min_savings_ms;
   cfg.min_remaining_fraction = std::clamp(min_remaining_fraction, 0.0, 1.0);
 
+  if (args.size() == 23 &&
+      args[22].type_index() != ffi::TypeIndex::kTVMFFINone) {
+    ParseOverlapConfig(args[22].cast<ffi::Map<ffi::String, ffi::Any>>(), &cfg);
+  }
+
   auto session = std::make_unique<MonitorSession>(std::move(cfg));
   session->Start();
 
@@ -463,6 +714,12 @@ ffi::Map<ffi::String, ffi::Any> StopMonitor(int64_t session_id) {
   out.Set("est_cpu_rem_ms", t.est_cpu_rem_ms);
   out.Set("est_vk_rem_ms", t.est_vk_rem_ms);
   out.Set("poll_count", t.poll_count);
+  out.Set("overlapped_gpu", t.overlapped_gpu);
+  out.Set("inputs_uploaded", t.inputs_uploaded);
+  out.Set("frozen_tail", static_cast<int64_t>(t.frozen_tail));
+  out.Set("vk_upload_ms", t.vk_upload_ms);
+  out.Set("vk_kernel_ms", t.vk_kernel_ms);
+  out.Set("overlap_error", ffi::String(t.overlap_error));
   return out;
 }
 

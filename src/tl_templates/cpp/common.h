@@ -149,3 +149,35 @@ extern "C" inline int32_t tl_atomic_load_i32(int32_t *ptr) {
       std::memory_order_acquire);
 #endif
 }
+
+// Atomically claims the next tile index below tile_end unless the stop-bit
+// (bit 30, 0x40000000) has been set by the preemption monitor. Returns -1 when
+// stopped or exhausted without mutating *next_tile.
+extern "C" inline int32_t tl_atomic_claim_tile_i32(int32_t *next_tile,
+                                                   int32_t tile_end) {
+  constexpr int32_t kStopBit = 0x40000000;
+#if defined(__GNUC__) || defined(__clang__)
+  int32_t cur = __atomic_load_n(next_tile, __ATOMIC_ACQUIRE);
+  while (true) {
+    if ((cur & kStopBit) != 0 || cur >= tile_end) {
+      return -1;
+    }
+    if (__atomic_compare_exchange_n(next_tile, &cur, cur + 1, /*weak=*/true,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+      return cur;
+    }
+  }
+#else
+  auto *atom = reinterpret_cast<std::atomic<int32_t> *>(next_tile);
+  int32_t cur = atom->load(std::memory_order_acquire);
+  while (true) {
+    if ((cur & kStopBit) != 0 || cur >= tile_end) {
+      return -1;
+    }
+    if (atom->compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel,
+                                    std::memory_order_acquire)) {
+      return cur;
+    }
+  }
+#endif
+}

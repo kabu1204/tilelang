@@ -156,6 +156,12 @@ class MonitorTelemetry:
     est_cpu_rem_ms: float = 0.0
     est_vk_rem_ms: float = 0.0
     poll_count: int = 0
+    overlapped_gpu: bool = False
+    inputs_uploaded: bool = False
+    frozen_tail: int = -1
+    vk_upload_ms: float = 0.0
+    vk_kernel_ms: float = 0.0
+    overlap_error: str = ""
 
 
 def has_native_handoff_monitor() -> bool:
@@ -378,13 +384,15 @@ class HandoffMonitorHandle:
         cost_model: HandoffCostModel | None,
         total_steps: int,
         progress_stride: int,
+        overlap_config: dict[str, Any] | None = None,
+        keepalive_refs: tuple[Any, ...] = (),
     ) -> None:
         self._native_session_id: int | None = None
         self._py_monitor: _PythonFallbackMonitor | None = None
         self._stopped = False
 
         # Keep strong references to tensors whose raw data_ptr() is observed by C++.
-        self._keepalive = (flag_tensor, progress_tensor, gpu_busy_flag)
+        self._keepalive = (flag_tensor, progress_tensor, gpu_busy_flag, overlap_config, *keepalive_refs)
 
         start_fn = tvm.ffi.get_global_func("tl.handoff.start_monitor", allow_missing=True) if policy.use_native_monitor else None
         stop_fn = tvm.ffi.get_global_func("tl.handoff.stop_monitor", allow_missing=True) if policy.use_native_monitor else None
@@ -400,32 +408,33 @@ class HandoffMonitorHandle:
             vk_full = float(cost_model.vk_full_ms) if cost_model is not None else 0.0
             gpu_ema = float(cost_model.gpu_slowdown_ema) if cost_model is not None else 1.0
 
-            self._native_session_id = int(
-                start_fn(
-                    flag_ptr,
-                    prog_ptr,
-                    prog_elem_bytes,
-                    busy_ptr,
-                    str(policy.mode),
-                    int(total_steps),
-                    int(progress_stride),
-                    float(policy.deadline_ms if policy.deadline_ms is not None else -1.0),
-                    float(policy.sla_ms if policy.sla_ms is not None else -1.0),
-                    float(policy.poll_interval_ms),
-                    float(policy.warmup_observe_ms),
-                    float(policy.window_ms),
-                    cpu_rate,
-                    vk_fixed,
-                    vk_full,
-                    gpu_ema,
-                    float(policy.gpu_busy_penalty_ms),
-                    float(policy.slowdown_threshold),
-                    int(policy.consecutive_slow_polls),
-                    float(policy.stall_threshold_ms),
-                    float(policy.min_savings_ms),
-                    float(policy.min_remaining_fraction),
-                )
-            )
+            call_args = [
+                flag_ptr,
+                prog_ptr,
+                prog_elem_bytes,
+                busy_ptr,
+                str(policy.mode),
+                int(total_steps),
+                int(progress_stride),
+                float(policy.deadline_ms if policy.deadline_ms is not None else -1.0),
+                float(policy.sla_ms if policy.sla_ms is not None else -1.0),
+                float(policy.poll_interval_ms),
+                float(policy.warmup_observe_ms),
+                float(policy.window_ms),
+                cpu_rate,
+                vk_fixed,
+                vk_full,
+                gpu_ema,
+                float(policy.gpu_busy_penalty_ms),
+                float(policy.slowdown_threshold),
+                int(policy.consecutive_slow_polls),
+                float(policy.stall_threshold_ms),
+                float(policy.min_savings_ms),
+                float(policy.min_remaining_fraction),
+            ]
+            if overlap_config is not None:
+                call_args.append(overlap_config)
+            self._native_session_id = int(start_fn(*call_args))
         else:
             self._py_monitor = _PythonFallbackMonitor(
                 flag_tensor=flag_tensor,
@@ -457,6 +466,12 @@ class HandoffMonitorHandle:
                     est_cpu_rem_ms=float(raw["est_cpu_rem_ms"]),
                     est_vk_rem_ms=float(raw["est_vk_rem_ms"]),
                     poll_count=int(raw["poll_count"]),
+                    overlapped_gpu=bool(raw.get("overlapped_gpu", False)),
+                    inputs_uploaded=bool(raw.get("inputs_uploaded", False)),
+                    frozen_tail=int(raw.get("frozen_tail", -1)),
+                    vk_upload_ms=float(raw.get("vk_upload_ms", 0.0)),
+                    vk_kernel_ms=float(raw.get("vk_kernel_ms", 0.0)),
+                    overlap_error=str(raw.get("overlap_error", "")),
                 )
             if self._py_monitor is not None:
                 return self._py_monitor.stop()
