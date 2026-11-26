@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -118,3 +119,33 @@ inline vec_type<T, N> clamp(vec_type<T, N> x, vec_type<T, N> lo,
 }
 
 } // namespace tl
+
+// Atomic work-stealing and progress helpers for multi-core CPU codegen.
+// Typed pointers match TIR CallNode external forward declarations emitted for
+// tirx.address_of(BufferLoad).
+extern "C" inline int32_t tl_atomic_fetch_add_i32(int32_t *ptr, int32_t delta) {
+#if defined(__GNUC__) || defined(__clang__)
+  return __atomic_fetch_add(ptr, delta, __ATOMIC_ACQ_REL);
+#else
+  return reinterpret_cast<std::atomic<int32_t> *>(ptr)->fetch_add(
+      delta, std::memory_order_acq_rel);
+#endif
+}
+
+extern "C" inline int64_t tl_atomic_fetch_add_i64(int64_t *ptr, int64_t delta) {
+#if defined(__GNUC__) || defined(__clang__)
+  return __atomic_fetch_add(ptr, delta, __ATOMIC_ACQ_REL);
+#else
+  return reinterpret_cast<std::atomic<int64_t> *>(ptr)->fetch_add(
+      delta, std::memory_order_acq_rel);
+#endif
+}
+
+extern "C" inline int32_t tl_atomic_load_i32(int32_t *ptr) {
+#if defined(__GNUC__) || defined(__clang__)
+  return __atomic_load_n(ptr, __ATOMIC_ACQUIRE);
+#else
+  return reinterpret_cast<const std::atomic<int32_t> *>(ptr)->load(
+      std::memory_order_acquire);
+#endif
+}

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 import threading
 import time
 from typing import Any, Literal
@@ -163,6 +164,35 @@ def has_native_handoff_monitor() -> bool:
         tvm.ffi.get_global_func("tl.handoff.start_monitor", allow_missing=True) is not None
         and tvm.ffi.get_global_func("tl.handoff.stop_monitor", allow_missing=True) is not None
     )
+
+
+def has_native_handoff_pool() -> bool:
+    """Return True if the C++17 persistent worker pool runtime is loaded."""
+    return (
+        tvm.ffi.get_global_func("tl.handoff.get_parallel_for_ptr", allow_missing=True) is not None
+        and tvm.ffi.get_global_func("tl.handoff.cpu_hardware_info", allow_missing=True) is not None
+    )
+
+
+def get_handoff_parallel_for_ptr() -> int:
+    """Return raw C function pointer ``TLHandoffParallelFor`` as an integer address."""
+    fn = tvm.ffi.get_global_func("tl.handoff.get_parallel_for_ptr", allow_missing=True)
+    if fn is None:
+        raise RuntimeError("Native handoff thread pool (tl.handoff.get_parallel_for_ptr) is not available; rebuild libtilelang")
+    ptr = int(fn())
+    if ptr == 0:
+        raise RuntimeError("tl.handoff.get_parallel_for_ptr returned null function pointer")
+    return ptr
+
+
+def get_cpu_hardware_info() -> dict[str, int]:
+    """Return CPU topology dictionary ``{'logical_cpus', 'p_cores', 'e_cores'}``."""
+    fn = tvm.ffi.get_global_func("tl.handoff.cpu_hardware_info", allow_missing=True)
+    if fn is not None:
+        raw = fn()
+        return {str(k): int(v) for k, v in raw.items()}
+    logical = max(1, int(os.cpu_count() or 1))
+    return {"logical_cpus": logical, "p_cores": logical, "e_cores": 0}
 
 
 class _PythonFallbackMonitor:

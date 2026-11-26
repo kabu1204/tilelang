@@ -18,6 +18,23 @@ def _sub_stmt_list(stmts: Sequence[tirx.Stmt], vmap: dict[tirx.Var, tirx.PrimExp
     return [tirx.stmt_functor.substitute(s, vmap) for s in stmts]
 
 
+def _address_of_elem0(buf: tirx.Buffer) -> tirx.PrimExpr:
+    zero = tirx.IntImm("int32", 0)
+    return tirx.call_intrin("handle", "tirx.address_of", tirx.BufferLoad(buf, [zero]))
+
+
+def _atomic_fetch_add_i32(buf: tirx.Buffer, delta: tirx.PrimExpr) -> tirx.PrimExpr:
+    return tirx.call_extern("int32", "tl_atomic_fetch_add_i32", _address_of_elem0(buf), _cast_if_needed("int32", delta))
+
+
+def _atomic_fetch_add_i64(buf: tirx.Buffer, delta: tirx.PrimExpr) -> tirx.PrimExpr:
+    return tirx.call_extern("int64", "tl_atomic_fetch_add_i64", _address_of_elem0(buf), _cast_if_needed("int64", delta))
+
+
+def _atomic_load_i32(buf: tirx.Buffer) -> tirx.PrimExpr:
+    return tirx.call_extern("int32", "tl_atomic_load_i32", _address_of_elem0(buf))
+
+
 def _make_grid_coord_binds(
     axes: list[_GridAxis],
     pid_var: tirx.Var,
@@ -102,6 +119,7 @@ def _rebuild_prim_func(
     new_tile_body: tirx.Stmt,
     extra_alloc_buffers: list[tirx.Buffer],
     symbol_suffix: str,
+    extra_attrs: dict[str, object] | None = None,
 ) -> tirx.PrimFunc:
     """Reassemble outer ``blockIdx.x`` loop, ``tilelang_root`` block, and ``PrimFunc`` attributes."""
     if parsed.tile_realize is not None:
@@ -175,6 +193,8 @@ def _rebuild_prim_func(
     orig_attrs.pop("tilelang_out_idx", None)
     orig_sym = str(orig_attrs.get("global_symbol", "kernel"))
     orig_attrs["global_symbol"] = f"{orig_sym}{symbol_suffix}"
+    if extra_attrs:
+        orig_attrs.update(extra_attrs)
 
     return tirx.PrimFunc(
         params=new_params,
@@ -578,4 +598,445 @@ def make_vulkan_kloop_offset_prim_func(func: tirx.PrimFunc) -> tirx.PrimFunc:
         new_tile_body=tile_body,
         extra_alloc_buffers=[],
         symbol_suffix="_vulkan_kloop_offset",
+    )
+
+
+def make_cpu_multicore_preemptible_prim_func(func: tirx.PrimFunc) -> tirx.PrimFunc:
+    """Transform a ``T.Kernel`` PrimFunc into a work-stealing multi-core preemptible CPU PrimFunc.
+
+    Appends ``(tile_end, next_tile, preempt_flag, completed_tile, worker_id, num_cpu_threads,
+    parallel_for_ptr)`` and steals tiles atomically from ``next_tile[0]`` while
+    ``preempt_flag[0] == 0``. Upon preemption each worker drains its in-flight tile, leaving
+    a contiguous hole-free tail ``[min(next_tile[0], tile_end), total_tiles)`` for Vulkan.
+    """
+    parsed = _unwrap_kernel_ast(func)
+    total_tiles = 1
+    for ax in parsed.axes:
+        total_tiles *= ax.extent
+
+    tile_end = tirx.Var("tile_end", "int32")
+    next_tile_handle = tirx.Var("next_tile_handle", "handle")
+    preempt_flag_handle = tirx.Var("preempt_flag_handle", "handle")
+    completed_tile_handle = tirx.Var("completed_tile_handle", "handle")
+    worker_id = tirx.Var("worker_id", "int32")
+    num_cpu_threads = tirx.Var("num_cpu_threads", "int32")
+    parallel_for_ptr = tirx.Var("parallel_for_ptr", "int64")
+
+    next_tile_buf = tirx.decl_buffer((1,), "int32", name="next_tile")
+    preempt_flag_buf = tirx.decl_buffer((1,), "int32", name="preempt_flag")
+    completed_tile_buf = tirx.decl_buffer((1,), "int32", name="completed_tile")
+
+    stop_loop_buf = tirx.decl_buffer((1,), "int32", name="stop_loop", scope="local")
+    pid_slot_buf = tirx.decl_buffer((1,), "int32", name="pid_slot", scope="local")
+
+    zero = tirx.IntImm("int32", 0)
+    one = tirx.IntImm("int32", 1)
+    pid_var = tirx.Var("pid", "int32")
+    guarded_tile_stmt = _build_guarded_linear_tile_stmt(parsed, pid_var, total_tiles)
+
+    steal_and_run = tirx.IfThenElse(
+        pid_var >= tile_end,
+        tirx.BufferStore(stop_loop_buf, one, [zero]),
+        tirx.SeqStmt(
+            [
+                guarded_tile_stmt,
+                tirx.Evaluate(_atomic_fetch_add_i32(completed_tile_buf, one)),
+            ]
+        ),
+    )
+    while_body = tirx.SeqStmt(
+        [
+            tirx.BufferStore(pid_slot_buf, _atomic_fetch_add_i32(next_tile_buf, one), [zero]),
+            tirx.Bind(pid_var, tirx.BufferLoad(pid_slot_buf, [zero])),
+            steal_and_run,
+        ]
+    )
+    while_cond = tirx.And(
+        tirx.BufferLoad(stop_loop_buf, [zero]) == zero,
+        _atomic_load_i32(preempt_flag_buf) == zero,
+    )
+    loop_block = tirx.SeqStmt(
+        [
+            tirx.BufferStore(stop_loop_buf, zero, [zero]),
+            tirx.While(while_cond, while_body),
+        ]
+    )
+
+    new_params = list(func.params) + [
+        tile_end,
+        next_tile_handle,
+        preempt_flag_handle,
+        completed_tile_handle,
+        worker_id,
+        num_cpu_threads,
+        parallel_for_ptr,
+    ]
+    new_buffer_map = dict(func.buffer_map)
+    new_buffer_map[next_tile_handle] = next_tile_buf
+    new_buffer_map[preempt_flag_handle] = preempt_flag_buf
+    new_buffer_map[completed_tile_handle] = completed_tile_buf
+
+    launch_bx = tirx.Var("cpu_launch_bx", "int32")
+    return _rebuild_prim_func(
+        orig_func=func,
+        parsed=parsed,
+        new_params=new_params,
+        new_buffer_map=new_buffer_map,
+        outer_var=launch_bx,
+        outer_extent=one,
+        new_tile_body=loop_block,
+        extra_alloc_buffers=[stop_loop_buf, pid_slot_buf],
+        symbol_suffix="_cpu_mc_preemptible",
+        extra_attrs={"tl_cpu_parallel_launch": True},
+    )
+
+
+def make_cpu_kloop_multicore_preemptible_prim_func(
+    func: tirx.PrimFunc,
+    *,
+    num_slots: int,
+    k_check_stride: int = 1,
+    progress_stride: int = 1,
+) -> tirx.PrimFunc:
+    """Transform a reduction PrimFunc into a multi-core CPU PrimFunc preemptible mid-tile along K.
+
+    Appends ``(partial_acc, worker_state, tile_end, k_split_tile, k_split_step, next_tile,
+    preempt_flag, progress_steps, worker_id, num_cpu_threads, parallel_for_ptr)``.
+    Each worker ``worker_id`` checkpoints any interrupted tile into ``partial_acc[worker_id, ...]``
+    and records ``(pid, done_k)`` in ``worker_state[worker_id, 0..1]``.
+    """
+    if num_slots < 1:
+        raise ValueError(f"num_slots must be >= 1, got {num_slots}")
+    if k_check_stride < 1:
+        raise ValueError(f"k_check_stride must be >= 1, got {k_check_stride}")
+    if progress_stride < 1:
+        raise ValueError(f"progress_stride must be >= 1, got {progress_stride}")
+
+    parsed = _unwrap_kernel_ast(func)
+    red = _parse_reduction_ast(parsed)
+    if red is None:
+        raise ValueError("PrimFunc does not have an identifiable T.clear -> serial K-loop -> epilogue structure")
+
+    total_tiles = 1
+    for ax in parsed.axes:
+        total_tiles *= ax.extent
+    num_k = red.info.num_k_steps
+
+    partial_acc_handle = tirx.Var("partial_acc_handle", "handle")
+    worker_state_handle = tirx.Var("worker_state_handle", "handle")
+    tile_end = tirx.Var("tile_end", "int32")
+    k_split_tile = tirx.Var("k_split_tile", "int32")
+    k_split_step = tirx.Var("k_split_step", "int32")
+    next_tile_handle = tirx.Var("next_tile_handle", "handle")
+    preempt_flag_handle = tirx.Var("preempt_flag_handle", "handle")
+    progress_steps_handle = tirx.Var("progress_steps_handle", "handle")
+    worker_id = tirx.Var("worker_id", "int32")
+    num_cpu_threads = tirx.Var("num_cpu_threads", "int32")
+    parallel_for_ptr = tirx.Var("parallel_for_ptr", "int64")
+
+    partial_acc_buf = tirx.decl_buffer((num_slots, *red.info.acc_shape), red.info.acc_dtype, name="partial_acc")
+    worker_state_buf = tirx.decl_buffer((num_slots, 2), "int32", name="worker_state")
+    next_tile_buf = tirx.decl_buffer((1,), "int32", name="next_tile")
+    preempt_flag_buf = tirx.decl_buffer((1,), "int32", name="preempt_flag")
+    progress_steps_buf = tirx.decl_buffer((1,), "int64", name="progress_steps")
+
+    cur_k_buf = tirx.decl_buffer((1,), "int32", name="cur_k", scope="local")
+    reported_k_buf = tirx.decl_buffer((1,), "int32", name="reported_k", scope="local")
+    stop_loop_buf = tirx.decl_buffer((1,), "int32", name="stop_loop", scope="local")
+    pid_slot_buf = tirx.decl_buffer((1,), "int32", name="pid_slot", scope="local")
+
+    zero = tirx.IntImm("int32", 0)
+    one = tirx.IntImm("int32", 1)
+    neg_one = tirx.IntImm("int32", -1)
+    neg_two = tirx.IntImm("int32", -2)
+    kt_imm = tirx.IntImm("int32", num_k)
+    gt_imm = tirx.IntImm("int32", total_tiles)
+    slots_imm = tirx.IntImm("int32", num_slots)
+
+    pid_var = tirx.Var("pid", "int32")
+    coord_binds, grid_vmap = _make_grid_coord_binds(parsed.axes, pid_var)
+
+    max_k_var = tirx.Var("max_k", "int32")
+    ko_var = tirx.Var("ko_tile", red.k_for.loop_var.dtype)
+    k_vmap = {**grid_vmap, red.k_for.loop_var: _cast_if_needed(red.k_for.loop_var.dtype, ko_var)}
+    k_body_sub = tirx.stmt_functor.substitute(red.k_for.body, k_vmap)
+    guarded_k_body = tirx.IfThenElse(
+        tirx.And(tirx.And(pid_var >= zero, pid_var < gt_imm), tirx.And(ko_var >= zero, ko_var < kt_imm)),
+        k_body_sub,
+        None,
+    )
+
+    one_k = _cast_if_needed(red.k_for.loop_var.dtype, one)
+    next_k_var = tirx.Var("next_k", "int32")
+    next_k_bind = tirx.Bind(next_k_var, _cast_if_needed("int32", ko_var + one_k))
+    if progress_stride == 1:
+        k_progress_stmts: list[tirx.Stmt] = [
+            tirx.Evaluate(_atomic_fetch_add_i64(progress_steps_buf, tirx.IntImm("int64", 1))),
+            tirx.BufferStore(reported_k_buf, next_k_var, [zero]),
+        ]
+    else:
+        p_stride_imm = tirx.IntImm("int32", progress_stride)
+        delta_k = next_k_var - tirx.BufferLoad(reported_k_buf, [zero])
+        k_progress_stmts = [
+            tirx.IfThenElse(
+                tirx.Or(tirx.truncmod(next_k_var, p_stride_imm) == zero, next_k_var == max_k_var),
+                tirx.SeqStmt(
+                    [
+                        tirx.Evaluate(_atomic_fetch_add_i64(progress_steps_buf, delta_k)),
+                        tirx.BufferStore(reported_k_buf, next_k_var, [zero]),
+                    ]
+                ),
+                None,
+            )
+        ]
+
+    k_while_body = tirx.SeqStmt(
+        [
+            tirx.Bind(ko_var, tirx.BufferLoad(cur_k_buf, [zero])),
+            guarded_k_body,
+            next_k_bind,
+            *k_progress_stmts,
+            tirx.BufferStore(cur_k_buf, next_k_var, [zero]),
+        ]
+    )
+
+    cur_k_load = tirx.BufferLoad(cur_k_buf, [zero])
+    if k_check_stride == 1:
+        k_while_cond = tirx.And(cur_k_load < max_k_var, _atomic_load_i32(preempt_flag_buf) == zero)
+    else:
+        k_stride_imm = tirx.IntImm("int32", k_check_stride)
+        k_while_cond = tirx.And(
+            cur_k_load < max_k_var,
+            tirx.Or(tirx.truncmod(cur_k_load, k_stride_imm) != zero, _atomic_load_i32(preempt_flag_buf) == zero),
+        )
+    k_while = tirx.While(k_while_cond, k_while_body)
+
+    done_k_var = tirx.Var("done_k", "int32")
+    unreported_var = tirx.Var("unreported_k", "int32")
+    save_partial_target = tirx.BufferLoad(partial_acc_buf, [worker_id] + [zero] * len(red.info.acc_shape))
+    save_partial_stmt = tirx.Evaluate(_tl_copy(red.acc_buf, save_partial_target))
+    epilogue_sub = _sub_stmt_list(red.epilogue_stmts, grid_vmap)
+    finish_tile_branch = epilogue_sub[0] if len(epilogue_sub) == 1 else tirx.SeqStmt(epilogue_sub)
+    preempt_tile_branch = tirx.SeqStmt(
+        [
+            tirx.IfThenElse(done_k_var > zero, save_partial_stmt, None),
+            tirx.BufferStore(worker_state_buf, pid_var, [worker_id, zero]),
+            tirx.BufferStore(worker_state_buf, done_k_var, [worker_id, one]),
+            tirx.BufferStore(stop_loop_buf, one, [zero]),
+        ]
+    )
+    post_k_stmt = tirx.SeqStmt(
+        [
+            tirx.Bind(done_k_var, tirx.BufferLoad(cur_k_buf, [zero])),
+            tirx.Bind(unreported_var, done_k_var - tirx.BufferLoad(reported_k_buf, [zero])),
+            tirx.IfThenElse(
+                unreported_var > zero,
+                tirx.Evaluate(_atomic_fetch_add_i64(progress_steps_buf, unreported_var)),
+                None,
+            ),
+            tirx.IfThenElse(done_k_var == kt_imm, finish_tile_branch, preempt_tile_branch),
+        ]
+    )
+
+    active_tile_stmt = tirx.SeqStmt(
+        [
+            *coord_binds,
+            *_sub_stmt_list(red.pre_clear_stmts, grid_vmap),
+            tirx.stmt_functor.substitute(red.clear_stmt, grid_vmap),
+            *_sub_stmt_list(red.mid_stmts, grid_vmap),
+            tirx.BufferStore(cur_k_buf, zero, [zero]),
+            tirx.BufferStore(reported_k_buf, zero, [zero]),
+            tirx.Bind(max_k_var, tirx.Select(tirx.Or(pid_var == k_split_tile, k_split_tile == neg_two), k_split_step, kt_imm)),
+            k_while,
+            post_k_stmt,
+        ]
+    )
+    steal_and_run = tirx.IfThenElse(
+        tirx.Or(pid_var >= tile_end, tirx.Or(pid_var < zero, pid_var >= gt_imm)),
+        tirx.BufferStore(stop_loop_buf, one, [zero]),
+        active_tile_stmt,
+    )
+    outer_while_body = tirx.SeqStmt(
+        [
+            tirx.BufferStore(pid_slot_buf, _atomic_fetch_add_i32(next_tile_buf, one), [zero]),
+            tirx.Bind(pid_var, tirx.BufferLoad(pid_slot_buf, [zero])),
+            steal_and_run,
+        ]
+    )
+    outer_while_cond = tirx.And(
+        tirx.BufferLoad(stop_loop_buf, [zero]) == zero,
+        _atomic_load_i32(preempt_flag_buf) == zero,
+    )
+    loop_block = tirx.IfThenElse(
+        tirx.And(worker_id >= zero, worker_id < slots_imm),
+        tirx.SeqStmt(
+            [
+                tirx.BufferStore(worker_state_buf, neg_one, [worker_id, zero]),
+                tirx.BufferStore(worker_state_buf, zero, [worker_id, one]),
+                tirx.BufferStore(stop_loop_buf, zero, [zero]),
+                tirx.While(outer_while_cond, outer_while_body),
+            ]
+        ),
+        None,
+    )
+
+    new_params = list(func.params) + [
+        partial_acc_handle,
+        worker_state_handle,
+        tile_end,
+        k_split_tile,
+        k_split_step,
+        next_tile_handle,
+        preempt_flag_handle,
+        progress_steps_handle,
+        worker_id,
+        num_cpu_threads,
+        parallel_for_ptr,
+    ]
+    new_buffer_map = dict(func.buffer_map)
+    new_buffer_map[partial_acc_handle] = partial_acc_buf
+    new_buffer_map[worker_state_handle] = worker_state_buf
+    new_buffer_map[next_tile_handle] = next_tile_buf
+    new_buffer_map[preempt_flag_handle] = preempt_flag_buf
+    new_buffer_map[progress_steps_handle] = progress_steps_buf
+
+    launch_bx = tirx.Var("cpu_launch_bx", "int32")
+    return _rebuild_prim_func(
+        orig_func=func,
+        parsed=parsed,
+        new_params=new_params,
+        new_buffer_map=new_buffer_map,
+        outer_var=launch_bx,
+        outer_extent=one,
+        new_tile_body=loop_block,
+        extra_alloc_buffers=[cur_k_buf, reported_k_buf, stop_loop_buf, pid_slot_buf],
+        symbol_suffix="_cpu_kloop_mc_preemptible",
+        extra_attrs={"tl_cpu_parallel_launch": True},
+    )
+
+
+def make_vulkan_kloop_multicore_prim_func(func: tirx.PrimFunc, *, num_slots: int) -> tirx.PrimFunc:
+    """Transform a reduction PrimFunc into a Vulkan PrimFunc resuming ``M`` partial tiles and a tail.
+
+    Appends ``(partial_acc, resume_meta, num_resume, tail_offset, remaining_tiles)``. Workgroups
+    with ``blockIdx.x < num_resume`` load ``(pid, k_start, slot_id) = resume_meta[blockIdx.x]``
+    and resume from ``partial_acc[slot_id]``; remaining workgroups compute fresh tail tiles starting
+    at ``tail_offset + (blockIdx.x - num_resume)``.
+    """
+    if num_slots < 1:
+        raise ValueError(f"num_slots must be >= 1, got {num_slots}")
+
+    parsed = _unwrap_kernel_ast(func)
+    red = _parse_reduction_ast(parsed)
+    if red is None:
+        raise ValueError("PrimFunc does not have an identifiable T.clear -> serial K-loop -> epilogue structure")
+
+    total_tiles = 1
+    for ax in parsed.axes:
+        total_tiles *= ax.extent
+    num_k = red.info.num_k_steps
+
+    partial_acc_handle = tirx.Var("partial_acc_handle", "handle")
+    resume_meta_handle = tirx.Var("resume_meta_handle", "handle")
+    num_resume = tirx.Var("num_resume", "int32")
+    tail_offset = tirx.Var("tail_offset", "int32")
+    remaining_tiles = tirx.Var("remaining_tiles", "int32")
+
+    partial_acc_buf = tirx.decl_buffer((num_slots, *red.info.acc_shape), red.info.acc_dtype, name="partial_acc")
+    resume_meta_buf = tirx.decl_buffer((num_slots, 3), "int32", name="resume_meta")
+
+    block_pid = tirx.Var("vk_block_pid", "int32")
+    safe_idx_var = tirx.Var("safe_resume_idx", "int32")
+    pid_var = tirx.Var("pid", "int32")
+    k0_var = tirx.Var("k0_start", "int32")
+    slot_var = tirx.Var("partial_slot", "int32")
+
+    zero = tirx.IntImm("int32", 0)
+    one = tirx.IntImm("int32", 1)
+    two = tirx.IntImm("int32", 2)
+    kt_imm = tirx.IntImm("int32", num_k)
+    gt_imm = tirx.IntImm("int32", total_tiles)
+
+    coord_binds, grid_vmap = _make_grid_coord_binds(parsed.axes, pid_var)
+    load_partial_src = tirx.BufferLoad(partial_acc_buf, [slot_var] + [zero] * len(red.info.acc_shape))
+    load_partial_stmt = tirx.Evaluate(_tl_copy(load_partial_src, red.acc_buf))
+    init_acc_stmt = tirx.IfThenElse(
+        k0_var > zero,
+        load_partial_stmt,
+        tirx.stmt_functor.substitute(red.clear_stmt, grid_vmap),
+    )
+
+    ko_rel_var = tirx.Var("ko_rel", "int32")
+    ko_var = tirx.Var("ko_tile", red.k_for.loop_var.dtype)
+    k_vmap = {**grid_vmap, red.k_for.loop_var: _cast_if_needed(red.k_for.loop_var.dtype, ko_var)}
+    k_body_sub = tirx.stmt_functor.substitute(red.k_for.body, k_vmap)
+    k_for_body = tirx.SeqStmt(
+        [
+            tirx.Bind(ko_var, k0_var + ko_rel_var),
+            tirx.IfThenElse(tirx.And(ko_var >= zero, ko_var < kt_imm), k_body_sub, None),
+        ]
+    )
+    k_for = tirx.For(ko_rel_var, zero, kt_imm - k0_var, tirx.ForKind.SERIAL, k_for_body)
+
+    active_tile_stmt = tirx.SeqStmt(
+        [
+            *coord_binds,
+            *_sub_stmt_list(red.pre_clear_stmts, grid_vmap),
+            init_acc_stmt,
+            *_sub_stmt_list(red.mid_stmts, grid_vmap),
+            k_for,
+            *_sub_stmt_list(red.epilogue_stmts, grid_vmap),
+        ]
+    )
+    guarded_tile = tirx.IfThenElse(
+        tirx.And(pid_var >= zero, pid_var < gt_imm),
+        active_tile_stmt,
+        None,
+    )
+    tile_body = tirx.SeqStmt(
+        [
+            tirx.Bind(safe_idx_var, tirx.Select(block_pid < num_resume, block_pid, zero)),
+            tirx.Bind(
+                pid_var,
+                tirx.Select(
+                    block_pid < num_resume,
+                    tirx.BufferLoad(resume_meta_buf, [safe_idx_var, zero]),
+                    tail_offset + (block_pid - num_resume),
+                ),
+            ),
+            tirx.Bind(
+                k0_var,
+                tirx.Select(
+                    block_pid < num_resume,
+                    tirx.BufferLoad(resume_meta_buf, [safe_idx_var, one]),
+                    zero,
+                ),
+            ),
+            tirx.Bind(
+                slot_var,
+                tirx.Select(
+                    block_pid < num_resume,
+                    tirx.BufferLoad(resume_meta_buf, [safe_idx_var, two]),
+                    zero,
+                ),
+            ),
+            guarded_tile,
+        ]
+    )
+
+    new_params = list(func.params) + [partial_acc_handle, resume_meta_handle, num_resume, tail_offset, remaining_tiles]
+    new_buffer_map = dict(func.buffer_map)
+    new_buffer_map[partial_acc_handle] = partial_acc_buf
+    new_buffer_map[resume_meta_handle] = resume_meta_buf
+
+    return _rebuild_prim_func(
+        orig_func=func,
+        parsed=parsed,
+        new_params=new_params,
+        new_buffer_map=new_buffer_map,
+        outer_var=block_pid,
+        outer_extent=remaining_tiles,
+        new_tile_body=tile_body,
+        extra_alloc_buffers=[],
+        symbol_suffix="_vulkan_kloop_mc_offset",
     )

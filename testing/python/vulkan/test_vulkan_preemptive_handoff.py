@@ -17,7 +17,9 @@ from tilelang.handoff import (
     HandoffMonitorHandle,
     alloc_uma_tensor_pair,
     compile_preemptive_tile_handoff,
+    get_cpu_hardware_info,
     has_native_handoff_monitor,
+    has_native_handoff_pool,
     inspect_kernel_grid,
     inspect_reduction_loop,
     make_cpu_kloop_preemptible_prim_func,
@@ -703,6 +705,214 @@ def test_adaptive_policies_skinny_gemm_end_to_end():
     assert res_guard.preempted is False
     assert res_guard.trigger_reason == "suppressed_break_even"
     torch.testing.assert_close(res_guard.output.float(), ref.float(), rtol=1e-2, atol=2e-2)
+
+
+def test_native_handoff_pool_and_hw_info():
+    assert has_native_handoff_pool()
+    hw = get_cpu_hardware_info()
+    assert hw["p_cores"] >= 1
+    assert hw["logical_cpus"] >= hw["p_cores"]
+    ptr_fn = tvm.ffi.get_global_func("tl.handoff.get_parallel_for_ptr")
+    assert int(ptr_fn()) != 0
+
+
+@tilelang.testing.requires_vulkan
+def test_multicore_outer_tile_gemm_preemptive_handoff():
+    M, N, K = 512, 512, 512
+    torch.manual_seed(0)
+    scale = 1.0 / math.sqrt(K)
+    A = (torch.randn((M, K), dtype=torch.float32) * scale).to(torch.float16)
+    B = (torch.randn((K, N), dtype=torch.float32) * scale).to(torch.float16)
+    ref = (A.float() @ B.float()).to(torch.float16)
+
+    gemm = _make_gemm_kernel(M, N, K, block_M=64, block_N=64, block_K=32, dtype="float16", accum_dtype="float32")
+    executor = compile_preemptive_tile_handoff(gemm, num_cpu_threads=4)
+    assert executor.num_cpu_threads == 4
+
+    # 1. Full multi-core CPU completion
+    res_full = executor.run(A, B)
+    assert res_full.cpu_tiles == 64
+    assert res_full.gpu_tiles == 0
+    assert res_full.preempted is False
+    assert res_full.num_cpu_threads == 4
+    torch.testing.assert_close(res_full.output.float(), ref.float(), rtol=1e-2, atol=2e-2)
+
+    # 2. Deterministic split (Staging and UMA)
+    res_st = executor.run(A, B, tile_split=23)
+    assert res_st.cpu_tiles == 23
+    assert res_st.gpu_tiles == 41
+    assert res_st.preempted is True
+    torch.testing.assert_close(res_st.output.float(), ref.float(), rtol=1e-2, atol=2e-2)
+
+    uma_args = executor.prepare_uma(A, B)
+    res_uma = executor.run(*uma_args, tile_split=23, use_uma=True)
+    assert res_uma.cpu_tiles == 23
+    assert res_uma.gpu_tiles == 41
+    assert res_uma.zero_copy_uma is True
+    torch.testing.assert_close(res_uma.output.float(), ref.float(), rtol=1e-2, atol=2e-2)
+
+    # 3. Runtime thread override
+    res_2t = executor.run(A, B, tile_split=16, num_cpu_threads=2)
+    assert res_2t.num_cpu_threads == 2
+    assert res_2t.cpu_tiles == 16
+    assert res_2t.gpu_tiles == 48
+    torch.testing.assert_close(res_2t.output.float(), ref.float(), rtol=1e-2, atol=2e-2)
+
+    # 4. Live preemption on a larger workload (hole-free drain across Staging and UMA)
+    M2, N2, K2 = 1024, 1024, 1024
+    scale2 = 1.0 / math.sqrt(K2)
+    A2 = (torch.randn((M2, K2), dtype=torch.float32) * scale2).to(torch.float16)
+    B2 = (torch.randn((K2, N2), dtype=torch.float32) * scale2).to(torch.float16)
+    ref2 = (A2.float() @ B2.float()).to(torch.float16)
+
+    gemm2 = _make_gemm_kernel(M2, N2, K2, block_M=64, block_N=64, block_K=32, dtype="float16", accum_dtype="float32")
+    ex2 = compile_preemptive_tile_handoff(gemm2, num_cpu_threads=4)
+    res_live_st = ex2.run(A2, B2, preempt_after_ms=1.5)
+    assert res_live_st.cpu_tiles + res_live_st.gpu_tiles == 256
+    assert res_live_st.preempted is True
+    torch.testing.assert_close(res_live_st.output.float(), ref2.float(), rtol=1e-2, atol=2e-2)
+
+    uma2 = ex2.prepare_uma(A2, B2)
+    res_live_uma = ex2.run(*uma2, preempt_after_ms=1.5, use_uma=True)
+    assert res_live_uma.cpu_tiles + res_live_uma.gpu_tiles == 256
+    assert res_live_uma.preempted is True
+    torch.testing.assert_close(res_live_uma.output.float(), ref2.float(), rtol=1e-2, atol=2e-2)
+
+
+@tilelang.testing.requires_vulkan
+def test_multicore_kloop_mid_tile_handoff_uma_and_staging():
+    M, N, K = 128, 256, 16384
+    torch.manual_seed(0)
+    scale = 1.0 / math.sqrt(K)
+    A = (torch.randn((M, K), dtype=torch.float32) * scale).to(torch.float16)
+    B = (torch.randn((K, N), dtype=torch.float32) * scale).to(torch.float16)
+    ref = (A.float() @ B.float()).to(torch.float16)
+
+    gemm = _make_gemm_kernel(M, N, K, block_M=64, block_N=64, block_K=32, dtype="float16", accum_dtype="float32")
+    executor = compile_preemptive_tile_handoff(
+        gemm,
+        enable_kloop_handoff=True,
+        num_cpu_threads=4,
+        k_check_stride=8,
+        progress_stride=8,
+    )
+    assert executor.num_cpu_threads == 4
+
+    # 1. Full multi-core CPU completion
+    res_full = executor.run(A, B)
+    assert res_full.cpu_tiles == 8
+    assert res_full.gpu_tiles == 0
+    assert res_full.partial_tiles_resumed == 0
+    assert res_full.preempted is False
+    torch.testing.assert_close(res_full.output.float(), ref.float(), rtol=1e-2, atol=2e-2)
+
+    # 2. Deterministic single-tile mid-K split (Staging and UMA)
+    res_det_st = executor.run(A, B, tile_split=1, k_split=100)
+    assert res_det_st.cpu_tiles == 1
+    assert res_det_st.completed_k == 100
+    assert res_det_st.partial_tiles_resumed == 1
+    assert res_det_st.gpu_tiles == 7
+    assert res_det_st.preempted is True
+    torch.testing.assert_close(res_det_st.output.float(), ref.float(), rtol=1e-2, atol=2e-2)
+
+    uma_args = executor.prepare_uma(A, B)
+    res_det_uma = executor.run(*uma_args, tile_split=1, k_split=100, use_uma=True)
+    assert res_det_uma.cpu_tiles == 1
+    assert res_det_uma.completed_k == 100
+    assert res_det_uma.partial_tiles_resumed == 1
+    assert res_det_uma.gpu_tiles == 7
+    assert res_det_uma.preempted is True
+    torch.testing.assert_close(res_det_uma.output.float(), ref.float(), rtol=1e-2, atol=2e-2)
+
+    # 3. Live multi-slot mid-K preemption (Staging scattered copyback + UMA)
+    res_live_st = executor.run(A, B, preempt_after_ms=1.5)
+    assert res_live_st.cpu_tiles + res_live_st.gpu_tiles == 8
+    assert res_live_st.preempted is True
+    assert res_live_st.partial_tiles_resumed >= 1
+    torch.testing.assert_close(res_live_st.output.float(), ref.float(), rtol=1e-2, atol=2e-2)
+
+    res_live_uma = executor.run(*uma_args, preempt_after_ms=1.5, use_uma=True)
+    assert res_live_uma.cpu_tiles + res_live_uma.gpu_tiles == 8
+    assert res_live_uma.preempted is True
+    assert res_live_uma.partial_tiles_resumed >= 1
+    torch.testing.assert_close(res_live_uma.output.float(), ref.float(), rtol=1e-2, atol=2e-2)
+
+
+@tilelang.testing.requires_vulkan
+def test_multicore_adaptive_scheduler_integration():
+    M, N, K = 128, 256, 16384
+    torch.manual_seed(0)
+    scale = 1.0 / math.sqrt(K)
+    A = (torch.randn((M, K), dtype=torch.float32) * scale).to(torch.float16)
+    B = (torch.randn((K, N), dtype=torch.float32) * scale).to(torch.float16)
+    ref = (A.float() @ B.float()).to(torch.float16)
+
+    gemm = _make_gemm_kernel(M, N, K, block_M=64, block_N=64, block_K=32, dtype="float16", accum_dtype="float32")
+    executor = compile_preemptive_tile_handoff(
+        gemm,
+        enable_kloop_handoff=True,
+        num_cpu_threads=4,
+        k_check_stride=8,
+        progress_stride=8,
+    )
+    uma_args = executor.prepare_uma(A, B)
+
+    # Warm once so DVFS / page faults do not skew 1-core vs 4-core calibration.
+    executor.run(*uma_args, use_uma=True)
+    model_1t = executor.calibrate(*uma_args, use_uma=True, num_cpu_threads=1)
+    model_4t = executor.calibrate(*uma_args, use_uma=True, num_cpu_threads=4)
+    assert executor.get_cost_model("uma", num_cpu_threads=4) is model_4t
+    assert model_4t.cpu_base_ms < model_1t.cpu_base_ms
+
+    res_clean = executor.run(
+        *uma_args,
+        use_uma=True,
+        policy=AdaptiveHandoffPolicy(
+            mode="slowdown",
+            slowdown_threshold=1.8,
+            consecutive_slow_polls=3,
+            stall_threshold_ms=5.0,
+            warmup_observe_ms=1.0,
+            poll_interval_ms=0.5,
+        ),
+        cost_model=model_4t,
+    )
+    assert res_clean.preempted is False
+    assert res_clean.num_cpu_threads == 4
+    assert res_clean.cpu_tiles == 8
+    torch.testing.assert_close(res_clean.output.float(), ref.float(), rtol=1e-2, atol=2e-2)
+
+    res_sla = executor.run(
+        *uma_args,
+        use_uma=True,
+        policy=AdaptiveHandoffPolicy(mode="sla", sla_ms=2.0, warmup_observe_ms=0.5, poll_interval_ms=0.5),
+        cost_model=model_4t,
+    )
+    assert res_sla.preempted is True
+    assert res_sla.trigger_reason == "sla_violation"
+    assert res_sla.num_cpu_threads == 4
+    torch.testing.assert_close(res_sla.output.float(), ref.float(), rtol=1e-2, atol=2e-2)
+
+
+@tilelang.testing.requires_vulkan
+def test_multicore_auto_threads_and_validation():
+    M, N, K = 64, 256, 256
+    gemm = _make_gemm_kernel(M, N, K, block_M=64, block_N=64, block_K=32, dtype="float16", accum_dtype="float32")
+    ex_auto = compile_preemptive_tile_handoff(gemm, num_cpu_threads="auto")
+    assert 1 <= ex_auto.num_cpu_threads <= 4
+
+    ex_clamped = compile_preemptive_tile_handoff(gemm, num_cpu_threads=16)
+    assert ex_clamped.num_cpu_threads == 4
+
+    with pytest.raises(ValueError, match="num_cpu_threads"):
+        compile_preemptive_tile_handoff(gemm, num_cpu_threads=0)
+    with pytest.raises(ValueError, match="cython"):
+        compile_preemptive_tile_handoff(gemm, cpu_execution_backend="tvm_ffi", num_cpu_threads=4)
+
+    A = torch.zeros((M, K), dtype=torch.float16)
+    B = torch.zeros((K, N), dtype=torch.float16)
+    with pytest.raises(ValueError, match="num_cpu_threads"):
+        ex_clamped.run(A, B, num_cpu_threads=5)
 
 
 if __name__ == "__main__":

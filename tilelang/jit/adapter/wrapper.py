@@ -835,6 +835,57 @@ class TLCPUSourceWrapper:
             return call_args
 
         _call_str = """"""
+        parallel_launch = bool(self.prim_func.attrs and self.prim_func.attrs.get("tl_cpu_parallel_launch", False))
+
+        if parallel_launch:
+            assert len(function_informations) == 1, "tl_cpu_parallel_launch requires exactly one device function"
+            function_name = next(iter(function_informations))
+            index = match_declare_kernel_cpu(code, function_name + "(")
+            paren_open = code.index("(", index)
+            paren_close = code.index(")", paren_open)
+            sig_decl = code[paren_open : paren_close + 1]
+            matched_names = func_call_args(sig_decl, function_args)
+            arg_type_by_name = {arg["name"]: arg["type"] for arg in function_args}
+            if "num_cpu_threads" not in arg_type_by_name or "parallel_for_ptr" not in arg_type_by_name:
+                raise ValueError("tl_cpu_parallel_launch requires 'num_cpu_threads' and 'parallel_for_ptr' parameters")
+
+            direct_call = f"{function_name}({', '.join(matched_names)})"
+            ctx_param_names = [name for name in matched_names if name != "worker_id"]
+            field_decls = "\n".join(f"                    {arg_type_by_name[name]} {name};" for name in ctx_param_names)
+            field_assigns = "\n".join(f"                  _ctx.{name} = {name};" for name in ctx_param_names)
+            ctx_call_args = ", ".join("_tl_tid" if name == "worker_id" else f"_c->{name}" for name in matched_names)
+            ctx_call = f"{function_name}({ctx_call_args})"
+
+            host_func = textwrap.dedent(f"""
+                #ifdef __cplusplus
+                extern "C"
+                #endif
+                int32_t call({def_args}) {{
+                  if (num_cpu_threads <= 1 || parallel_for_ptr == 0) {{
+                    return {direct_call};
+                  }}
+                  struct _TLParallelCtx {{
+                {field_decls}
+                    std::atomic<int32_t> status;
+                    static void run(int32_t _tl_tid, void* _tl_raw_ctx) {{
+                      auto* _c = static_cast<_TLParallelCtx*>(_tl_raw_ctx);
+                      int32_t _rc = {ctx_call};
+                      if (_rc != 0) {{
+                        int32_t _expected = 0;
+                        _c->status.compare_exchange_strong(_expected, _rc);
+                      }}
+                    }}
+                  }};
+                  _TLParallelCtx _ctx;
+                {field_assigns}
+                  _ctx.status.store(0, std::memory_order_relaxed);
+                  reinterpret_cast<void (*)(int32_t, void (*)(int32_t, void*), void*)>(
+                      static_cast<uintptr_t>(parallel_for_ptr))(
+                      num_cpu_threads, &_TLParallelCtx::run, &_ctx);
+                  return _ctx.status.load(std::memory_order_acquire);
+                }}
+            """)
+            return host_func
 
         for function_name, _ in function_informations.items():
             # Find the location of the global kernel function in the code

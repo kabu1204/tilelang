@@ -6,6 +6,7 @@ Reproducible benchmark suite tracking the progression of single-source CPU -> Vu
 2. `bench_step2_preemptive_handoff.py`: Tile-granularity preemptive handoff split sweeps (`2048^3`, `G=1024` tiles) and live timer preemption overhead.
 3. `bench_step3_kloop_uma_handoff.py`: Reduction-dimension (K-loop) mid-tile continuation, Vulkan UMA zero-copy vs staging buffers, and bursty interference tail-latency sweeps.
 4. `bench_step4_adaptive_scheduler.py`: Native C++ monitor vs Python timer under GIL/CPU contention, adaptive online slowdown/SLA scheduling, break-even/small-op guards, and GPU-busy avoidance.
+5. `bench_step5_multicore_handoff.py`: Multi-core CPU scaling (`1..P-cores`), outer-tile work-stealing handoff (`2048^3` UMA vs Staging), and multi-slot K-loop mid-tile preemption under P-core contention.
 
 ## Usage
 
@@ -15,6 +16,7 @@ python benchmark/handoff/bench_step1_dual_target.py
 python benchmark/handoff/bench_step2_preemptive_handoff.py
 python benchmark/handoff/bench_step3_kloop_uma_handoff.py
 python benchmark/handoff/bench_step4_adaptive_scheduler.py
+python benchmark/handoff/bench_step5_multicore_handoff.py
 ```
 
 Set `TILELANG_DISABLE_CACHE=1` when benchmarking fresh IR/compiler changes.

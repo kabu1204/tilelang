@@ -19,11 +19,16 @@ from .scheduler import (
     AdaptiveHandoffPolicy,
     HandoffCostModel,
     MonitorTelemetry,
+    get_cpu_hardware_info,
     has_native_handoff_monitor,
+    has_native_handoff_pool,
 )
 from .transforms import (
+    make_cpu_kloop_multicore_preemptible_prim_func,
     make_cpu_kloop_preemptible_prim_func,
+    make_cpu_multicore_preemptible_prim_func,
     make_cpu_preemptible_prim_func,
+    make_vulkan_kloop_multicore_prim_func,
     make_vulkan_kloop_offset_prim_func,
     make_vulkan_offset_prim_func,
 )
@@ -39,11 +44,16 @@ __all__ = [
     "ReductionLoopInfo",
     "TargetLike",
     "compile_preemptive_tile_handoff",
+    "get_cpu_hardware_info",
     "has_native_handoff_monitor",
+    "has_native_handoff_pool",
     "inspect_kernel_grid",
     "inspect_reduction_loop",
+    "make_cpu_kloop_multicore_preemptible_prim_func",
     "make_cpu_kloop_preemptible_prim_func",
+    "make_cpu_multicore_preemptible_prim_func",
     "make_cpu_preemptible_prim_func",
+    "make_vulkan_kloop_multicore_prim_func",
     "make_vulkan_kloop_offset_prim_func",
     "make_vulkan_offset_prim_func",
 ]
