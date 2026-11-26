@@ -4,6 +4,7 @@ from .analysis import (
     KernelGridInfo,
     OutputTileSpec,
     ReductionLoopInfo,
+    StateBufferSpec,
     inspect_kernel_grid,
     inspect_reduction_loop,
 )
@@ -11,6 +12,15 @@ from .executor import (
     HandoffResult,
     PreemptiveTileHandoffExecutor,
     compile_preemptive_tile_handoff,
+)
+from .pipeline import (
+    DevicePreference,
+    HandoffPipeline,
+    HandoffRuntime,
+    PipelineOpRecord,
+    PipelineOpSpec,
+    PipelineResult,
+    RuntimeSnapshot,
 )
 from .scheduler import (
     AdaptiveHandoffPolicy,
@@ -40,14 +50,22 @@ from .uma import (
 
 __all__ = [
     "AdaptiveHandoffPolicy",
+    "DevicePreference",
     "HandoffCostModel",
     "HandoffMonitorHandle",
+    "HandoffPipeline",
     "HandoffResult",
+    "HandoffRuntime",
     "KernelGridInfo",
     "MonitorTelemetry",
     "OutputTileSpec",
+    "PipelineOpRecord",
+    "PipelineOpSpec",
+    "PipelineResult",
     "PreemptiveTileHandoffExecutor",
     "ReductionLoopInfo",
+    "RuntimeSnapshot",
+    "StateBufferSpec",
     "UMABufferPair",
     "alloc_uma_tensor_pair",
     "compile_preemptive_tile_handoff",

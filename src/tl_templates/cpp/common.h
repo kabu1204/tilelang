@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cmath>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -27,6 +28,12 @@ template <typename T, int N> struct vec_type {
   template <typename U> explicit vec_type(const vec_type<U, N> &o) {
     for (int i = 0; i < N; i++)
       data[i] = static_cast<T>(o.data[i]);
+  }
+  vec_type operator-() const {
+    vec_type r;
+    for (int i = 0; i < N; i++)
+      r.data[i] = -data[i];
+    return r;
   }
   vec_type operator+(const vec_type &o) const {
     vec_type r;
@@ -116,6 +123,75 @@ inline vec_type<T, N> clamp(vec_type<T, N> x, vec_type<T, N> lo,
     result.data[i] = clamp(x.data[i], lo.data[i], hi.data[i]);
   }
   return result;
+}
+
+template <typename T> inline T min(T a, T b) { return a < b ? a : b; }
+template <typename T> inline T max(T a, T b) { return a > b ? a : b; }
+
+template <typename T, int N>
+inline vec_type<T, N> min(const vec_type<T, N> &a, const vec_type<T, N> &b) {
+  vec_type<T, N> r;
+  for (int i = 0; i < N; ++i) {
+    r.data[i] = a.data[i] < b.data[i] ? a.data[i] : b.data[i];
+  }
+  return r;
+}
+
+template <typename T, int N>
+inline vec_type<T, N> max(const vec_type<T, N> &a, const vec_type<T, N> &b) {
+  vec_type<T, N> r;
+  for (int i = 0; i < N; ++i) {
+    r.data[i] = a.data[i] > b.data[i] ? a.data[i] : b.data[i];
+  }
+  return r;
+}
+
+#define TL_DEFINE_UNARY_MATH(name, fn)                                         \
+  inline float name(float x) { return std::fn(x); }                            \
+  inline double name(double x) { return std::fn(x); }                          \
+  inline half name(half x) {                                                   \
+    return static_cast<half>(std::fn(static_cast<float>(x)));                  \
+  }                                                                            \
+  template <typename T, int N>                                                 \
+  inline vec_type<T, N> name(const vec_type<T, N> &x) {                        \
+    vec_type<T, N> r;                                                          \
+    for (int i = 0; i < N; ++i) {                                              \
+      r.data[i] = name(x.data[i]);                                             \
+    }                                                                          \
+    return r;                                                                  \
+  }
+
+TL_DEFINE_UNARY_MATH(exp, exp)
+TL_DEFINE_UNARY_MATH(exp2, exp2)
+TL_DEFINE_UNARY_MATH(log, log)
+TL_DEFINE_UNARY_MATH(log2, log2)
+TL_DEFINE_UNARY_MATH(log10, log10)
+TL_DEFINE_UNARY_MATH(sqrt, sqrt)
+TL_DEFINE_UNARY_MATH(tanh, tanh)
+TL_DEFINE_UNARY_MATH(fabs, fabs)
+TL_DEFINE_UNARY_MATH(erf, erf)
+TL_DEFINE_UNARY_MATH(sin, sin)
+TL_DEFINE_UNARY_MATH(cos, cos)
+TL_DEFINE_UNARY_MATH(floor, floor)
+TL_DEFINE_UNARY_MATH(ceil, ceil)
+TL_DEFINE_UNARY_MATH(round, round)
+TL_DEFINE_UNARY_MATH(trunc, trunc)
+
+#undef TL_DEFINE_UNARY_MATH
+
+inline float pow(float x, float y) { return std::pow(x, y); }
+inline double pow(double x, double y) { return std::pow(x, y); }
+inline half pow(half x, half y) {
+  return static_cast<half>(
+      std::pow(static_cast<float>(x), static_cast<float>(y)));
+}
+template <typename T, int N>
+inline vec_type<T, N> pow(const vec_type<T, N> &x, const vec_type<T, N> &y) {
+  vec_type<T, N> r;
+  for (int i = 0; i < N; ++i) {
+    r.data[i] = pow(x.data[i], y.data[i]);
+  }
+  return r;
 }
 
 } // namespace tl

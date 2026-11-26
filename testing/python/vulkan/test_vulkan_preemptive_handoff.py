@@ -16,6 +16,8 @@ from tilelang.handoff import (
     AdaptiveHandoffPolicy,
     HandoffCostModel,
     HandoffMonitorHandle,
+    HandoffPipeline,
+    HandoffRuntime,
     alloc_uma_tensor_pair,
     compile_preemptive_tile_handoff,
     get_cpu_hardware_info,
@@ -25,6 +27,7 @@ from tilelang.handoff import (
     inspect_reduction_loop,
     make_cpu_kloop_preemptible_prim_func,
     make_cpu_preemptible_prim_func,
+    make_vulkan_kloop_multicore_prim_func,
     make_vulkan_kloop_offset_prim_func,
     make_vulkan_offset_prim_func,
     query_vulkan_uma_support,
@@ -1080,6 +1083,517 @@ def test_gil_free_kloop_staging_preupload_overlap():
     assert res.partial_tiles_resumed >= 1
     assert res.cpu_tiles + res.gpu_tiles == 8
     torch.testing.assert_close(res.output.float(), ref.float(), rtol=1e-2, atol=2e-2)
+
+
+def _make_flash_attention_kernel(
+    B: int,
+    H: int,
+    Sq: int,
+    Skv: int,
+    D: int,
+    *,
+    block_M: int = 32,
+    block_N: int = 32,
+    dtype: str = "float32",
+    is_causal: bool = False,
+    threads: int = 64,
+):
+    scale = (1.0 / D) ** 0.5 * 1.44269504
+
+    @T.prim_func
+    def flashattn(
+        Q: T.Tensor((B, H, Sq, D), dtype),
+        K: T.Tensor((B, H, Skv, D), dtype),
+        V: T.Tensor((B, H, Skv, D), dtype),
+    ):
+        O = T.empty((B, H, Sq, D), dtype)
+        with T.Kernel(T.ceildiv(Sq, block_M), H, B, threads=threads) as (bx, by, bz):
+            Q_shared = T.alloc_shared((block_M, D), dtype)
+            K_shared = T.alloc_shared((block_N, D), dtype)
+            V_shared = T.alloc_shared((block_N, D), dtype)
+            P_shared = T.alloc_shared((block_M, block_N), dtype)
+            acc_s = T.alloc_fragment((block_M, block_N), "float32")
+            acc_o = T.alloc_fragment((block_M, D), "float32")
+            scores_max = T.alloc_fragment((block_M,), "float32")
+            scores_max_prev = T.alloc_fragment((block_M,), "float32")
+            scores_scale = T.alloc_fragment((block_M,), "float32")
+            scores_sum = T.alloc_fragment((block_M,), "float32")
+            logsum = T.alloc_fragment((block_M,), "float32")
+
+            T.copy(Q[bz, by, bx * block_M : (bx + 1) * block_M, :], Q_shared)
+            T.fill(acc_o, 0)
+            T.fill(logsum, 0)
+            T.fill(scores_max, -T.infinity("float32"))
+
+            for k in T.Pipelined(T.ceildiv(Skv, block_N), num_stages=0):
+                T.copy(K[bz, by, k * block_N : (k + 1) * block_N, :], K_shared)
+                T.clear(acc_s)
+                T.gemm(Q_shared, K_shared, acc_s, transpose_B=True)
+                if is_causal:
+                    for i, j in T.Parallel(block_M, block_N):
+                        q_idx = bx * block_M + i + (Skv - Sq)
+                        k_idx = k * block_N + j
+                        acc_s[i, j] = T.if_then_else(q_idx >= k_idx, acc_s[i, j], -1e9)
+
+                T.copy(scores_max, scores_max_prev)
+                T.fill(scores_max, -T.infinity("float32"))
+                T.reduce_max(acc_s, scores_max, dim=1, clear=False)
+                for i in T.Parallel(block_M):
+                    scores_max[i] = T.max(scores_max[i], scores_max_prev[i])
+                for i in T.Parallel(block_M):
+                    scores_scale[i] = T.exp2(scores_max_prev[i] * scale - scores_max[i] * scale)
+                for i, j in T.Parallel(block_M, block_N):
+                    acc_s[i, j] = T.exp2(acc_s[i, j] * scale - scores_max[i] * scale)
+                T.reduce_sum(acc_s, scores_sum, dim=1)
+                for i in T.Parallel(block_M):
+                    logsum[i] = logsum[i] * scores_scale[i] + scores_sum[i]
+                for i, j in T.Parallel(block_M, D):
+                    acc_o[i, j] *= scores_scale[i]
+
+                T.copy(acc_s, P_shared)
+                T.copy(V[bz, by, k * block_N : (k + 1) * block_N, :], V_shared)
+                T.gemm(P_shared, V_shared, acc_o)
+
+            for i, j in T.Parallel(block_M, D):
+                acc_o[i, j] /= logsum[i]
+            T.copy(acc_o, O[bz, by, bx * block_M : (bx + 1) * block_M, :])
+        return O
+
+    return flashattn
+
+
+def _make_rmsnorm_kernel(M: int, D: int, block_M: int = 16, threads: int = 64):
+    @T.prim_func
+    def rmsnorm(X: T.Tensor((M, D), "float32"), W: T.Tensor((D,), "float32")):
+        Y = T.empty((M, D), "float32")
+        with T.Kernel(T.ceildiv(M, block_M), threads=threads) as (bx,):
+            x_frag = T.alloc_fragment((block_M, D), "float32")
+            sq_frag = T.alloc_fragment((block_M, D), "float32")
+            sum_frag = T.alloc_fragment((block_M,), "float32")
+            w_shared = T.alloc_shared((D,), "float32")
+            T.copy(X[bx * block_M : (bx + 1) * block_M, :], x_frag)
+            T.copy(W, w_shared)
+            for i, j in T.Parallel(block_M, D):
+                sq_frag[i, j] = x_frag[i, j] * x_frag[i, j]
+            T.reduce_sum(sq_frag, sum_frag, dim=1)
+            for i, j in T.Parallel(block_M, D):
+                x_frag[i, j] = x_frag[i, j] * T.rsqrt(sum_frag[i] / float(D) + 1e-6) * w_shared[j]
+            T.copy(x_frag, Y[bx * block_M : (bx + 1) * block_M, :])
+        return Y
+
+    return rmsnorm
+
+
+def _make_swiglu_kernel(M: int, D: int, block_M: int = 16, threads: int = 64):
+    @T.prim_func
+    def swiglu(Gate: T.Tensor((M, D), "float32"), Up: T.Tensor((M, D), "float32")):
+        Out = T.empty((M, D), "float32")
+        with T.Kernel(T.ceildiv(M, block_M), threads=threads) as (bx,):
+            g_frag = T.alloc_fragment((block_M, D), "float32")
+            u_frag = T.alloc_fragment((block_M, D), "float32")
+            T.copy(Gate[bx * block_M : (bx + 1) * block_M, :], g_frag)
+            T.copy(Up[bx * block_M : (bx + 1) * block_M, :], u_frag)
+            for i, j in T.Parallel(block_M, D):
+                g = g_frag[i, j]
+                g_frag[i, j] = (g / (1.0 + T.exp(-g))) * u_frag[i, j]
+            T.copy(g_frag, Out[bx * block_M : (bx + 1) * block_M, :])
+        return Out
+
+    return swiglu
+
+
+def _make_residual_add_kernel(M: int, D: int, block_M: int = 16, threads: int = 64):
+    @T.prim_func
+    def res_add(A: T.Tensor((M, D), "float32"), B: T.Tensor((M, D), "float32")):
+        C = T.empty((M, D), "float32")
+        with T.Kernel(T.ceildiv(M, block_M), threads=threads) as (bx,):
+            for i, j in T.Parallel(block_M, D):
+                C[bx * block_M + i, j] = A[bx * block_M + i, j] + B[bx * block_M + i, j]
+        return C
+
+    return res_add
+
+
+def _make_split_heads_kernel(B: int, H: int, S: int, D: int, block_M: int = 32, threads: int = 64):
+    @T.prim_func
+    def split_heads(X: T.Tensor((B * S, H * D), "float32")):
+        Y = T.empty((B, H, S, D), "float32")
+        with T.Kernel(T.ceildiv(S, block_M), H, B, threads=threads) as (bx, by, bz):
+            for i, j in T.Parallel(block_M, D):
+                Y[bz, by, bx * block_M + i, j] = X[bz * S + bx * block_M + i, by * D + j]
+        return Y
+
+    return split_heads
+
+
+def _make_merge_heads_kernel(B: int, H: int, S: int, D: int, block_M: int = 16, threads: int = 64):
+    @T.prim_func
+    def merge_heads(X: T.Tensor((B, H, S, D), "float32")):
+        Y = T.empty((B * S, H * D), "float32")
+        with T.Kernel(T.ceildiv(B * S, block_M), threads=threads) as (bx,):
+            for h in T.serial(H):
+                for i, j in T.Parallel(block_M, D):
+                    row = bx * block_M + i
+                    Y[row, h * D + j] = X[row // S, h, row % S, j]
+        return Y
+
+    return merge_heads
+
+
+@requires_vulkan_codegen
+def test_multistate_reduction_analysis_and_contiguous_slabs():
+    fa = _make_flash_attention_kernel(1, 2, 64, 128, 32)
+    grid = inspect_kernel_grid(fa)
+    assert grid.total_tiles == 4
+    assert grid.output_specs[0].mode == "contiguous_slabs"
+    assert grid.output_specs[0].slab_dim_extent == 64
+    assert grid.output_specs[0].slab_inner_elems == 32
+    assert grid.output_specs[0].tile_n == 32
+
+    red = inspect_reduction_loop(fa)
+    assert red is not None
+    assert red.num_k_steps == 4
+    assert [s.name for s in red.state_buffers] == ["acc_o", "scores_max", "logsum"]
+    assert red.state_buffers[0].shape == (32, 32)
+    assert red.state_buffers[1].shape == (32,)
+    assert red.state_buffers[2].shape == (32,)
+    assert red.total_state_bytes == (32 * 32 + 32 + 32) * 4
+
+    rms = _make_rmsnorm_kernel(64, 64)
+    rms_grid = inspect_kernel_grid(rms)
+    assert rms_grid.output_specs[0].mode == "contiguous_slabs"
+    assert rms_grid.output_specs[0].tile_n == 16
+    assert rms_grid.output_specs[0].slab_inner_elems == 64
+    assert inspect_reduction_loop(rms) is None
+    for extra_fn in (
+        rms,
+        _make_swiglu_kernel(64, 128),
+        _make_residual_add_kernel(64, 64),
+        _make_split_heads_kernel(1, 2, 64, 32),
+        _make_merge_heads_kernel(1, 2, 64, 32),
+    ):
+        assert inspect_kernel_grid(extra_fn).output_specs[0].mode == "contiguous_slabs"
+
+    adreno_target = tilelang.tvm.target.Target(_ADRENO_750_TARGET)
+    vk_sc = _lower_to_spirv(make_vulkan_kloop_offset_prim_func(fa), target=adreno_target)
+    vk_mc = _lower_to_spirv(make_vulkan_kloop_multicore_prim_func(fa, num_slots=4), target=adreno_target)
+    assert "PushConstant" in vk_sc
+    assert "PushConstant" in vk_mc
+
+
+@tilelang.testing.requires_vulkan
+@pytest.mark.parametrize("is_causal", [False, True])
+def test_flash_attention_multistate_kloop_handoff(is_causal: bool):
+    B, H, Sq, Skv, D = 1, 2, 64, 192, 32
+    torch.manual_seed(0)
+    Q = torch.randn((B, H, Sq, D), dtype=torch.float32)
+    K = torch.randn((B, H, Skv, D), dtype=torch.float32)
+    V = torch.randn((B, H, Skv, D), dtype=torch.float32)
+
+    scores = torch.einsum("bhqd,bhkd->bhqk", Q, K) / math.sqrt(D)
+    if is_causal:
+        mask = torch.tril(torch.ones((Sq, Skv), dtype=torch.bool), diagonal=Skv - Sq)
+        scores = scores.masked_fill(~mask, float("-inf"))
+    ref = torch.einsum("bhqk,bhkd->bhqd", torch.softmax(scores, dim=-1), V)
+
+    fa = _make_flash_attention_kernel(B, H, Sq, Skv, D, block_M=32, block_N=32, is_causal=is_causal)
+    for num_threads in (1, 4):
+        ex = compile_preemptive_tile_handoff(fa, enable_kloop_handoff=True, num_cpu_threads=num_threads)
+        uma_args = ex.prepare_uma(Q, K, V)
+        for use_uma in (False, True):
+            args = uma_args if use_uma else (Q, K, V)
+            for ts, ks in [(0, 0), (0, 1), (1, 3), (2, 5), (4, 0)]:
+                res = ex.run(*args, tile_split=ts, k_split=ks, use_uma=use_uma)
+                assert res.cpu_tiles == ts
+                assert res.completed_k == ks
+                assert res.gpu_tiles == 4 - ts
+                assert res.partial_tiles_resumed == (1 if ks > 0 else 0)
+                torch.testing.assert_close(res.output, ref, rtol=1e-4, atol=1e-4)
+
+    # Live timer preemption on deeper FlashAttention KV sequence (UMA + multi-core).
+    Skv_deep = 4096
+    Kd = torch.randn((B, H, Skv_deep, D), dtype=torch.float32)
+    Vd = torch.randn((B, H, Skv_deep, D), dtype=torch.float32)
+    scores_d = torch.einsum("bhqd,bhkd->bhqk", Q, Kd) / math.sqrt(D)
+    if is_causal:
+        mask_d = torch.tril(torch.ones((Sq, Skv_deep), dtype=torch.bool), diagonal=Skv_deep - Sq)
+        scores_d = scores_d.masked_fill(~mask_d, float("-inf"))
+    ref_d = torch.einsum("bhqk,bhkd->bhqd", torch.softmax(scores_d, dim=-1), Vd)
+
+    fa_deep = _make_flash_attention_kernel(B, H, Sq, Skv_deep, D, block_M=32, block_N=32, is_causal=is_causal)
+    ex_deep = compile_preemptive_tile_handoff(fa_deep, enable_kloop_handoff=True, num_cpu_threads=4, k_check_stride=1, progress_stride=1)
+    uma_d = ex_deep.prepare_uma(Q, Kd, Vd)
+    res_live = ex_deep.run(*uma_d, preempt_after_ms=0.3, use_uma=True)
+    assert res_live.preempted is True
+    assert res_live.cpu_tiles + res_live.gpu_tiles == 4
+    torch.testing.assert_close(res_live.output, ref_d, rtol=1e-4, atol=1e-4)
+
+
+@tilelang.testing.requires_vulkan
+def test_handoff_runtime_hysteresis_and_recovery():
+    M, N, K = 128, 128, 128
+    torch.manual_seed(0)
+    scale = 1.0 / math.sqrt(K)
+    A = (torch.randn((M, K), dtype=torch.float32) * scale).to(torch.float16)
+    B = (torch.randn((K, N), dtype=torch.float32) * scale).to(torch.float16)
+    ref = (A.float() @ B.float()).to(torch.float16)
+
+    gemm = _make_gemm_kernel(M, N, K, block_M=64, block_N=64, block_K=32, dtype="float16", accum_dtype="float32")
+    ex = compile_preemptive_tile_handoff(gemm, num_cpu_threads=4)
+    uma_args = ex.prepare_uma(A, B)
+    real_model = ex.calibrate(*uma_args, use_uma=True)
+
+    now_sec = [0.0]
+    policy = AdaptiveHandoffPolicy(
+        mode="slowdown",
+        slowdown_threshold=1.35,
+        consecutive_slow_polls=1,
+        warmup_observe_ms=0.1,
+        poll_interval_ms=0.2,
+        min_cpu_ms_for_handoff=0.0,
+    )
+    runtime = HandoffRuntime(
+        policy=policy,
+        sticky_enter_slowdown=1.35,
+        sticky_exit_slowdown=1.20,
+        sticky_enter_preemptions=1,
+        min_sticky_ops=2,
+        sticky_cooldown_ms=10.0,
+        max_sticky_cooldown_ms=40.0,
+        recovery_confirm_probes=1,
+        sticky_on_deadline=True,
+        clock=lambda: now_sec[0],
+    )
+
+    # 1. Healthy run stays on CPU.
+    fast_cpu_model = HandoffCostModel(total_steps=real_model.total_steps, cpu_base_ms=100.0, vk_fixed_ms=1.0, vk_full_ms=1.0, mode="uma")
+    r0 = runtime.run_op("op0", ex, *uma_args, use_uma=True, cost_model=fast_cpu_model)
+    assert r0.start_device == "cpu" and not r0.result.preempted
+    assert runtime.state == "cpu"
+
+    # 2. Preemption transitions runtime to gpu_sticky.
+    r1 = runtime.run_op("op1", ex, *uma_args, use_uma=True, preempt_after_ms=0.0)
+    assert r1.result.preempted is True
+    assert runtime.state == "gpu_sticky"
+    torch.testing.assert_close(r1.result.output.float(), ref.float(), rtol=1e-2, atol=2e-2)
+
+    # 3. Downstream op skips CPU directly onto Vulkan (sticky_gpu).
+    r2 = runtime.run_op("op2", ex, *uma_args, use_uma=True, cost_model=real_model)
+    assert r2.start_device == "vulkan"
+    assert r2.result.cpu_tiles == 0 and r2.result.gpu_tiles == 4
+    assert r2.result.trigger_reason == "sticky_gpu"
+
+    # 4. Second sticky op before cooldown still runs on Vulkan.
+    now_sec[0] += 0.005
+    r3 = runtime.run_op("op3", ex, *uma_args, use_uma=True, cost_model=real_model)
+    assert r3.start_device == "vulkan"
+    small_op_model = HandoffCostModel(total_steps=real_model.total_steps, cpu_base_ms=0.05, vk_fixed_ms=1.0, vk_full_ms=1.0, mode="uma")
+    assert (
+        runtime.peek_start_device(
+            ex,
+            use_uma=True,
+            policy=AdaptiveHandoffPolicy(min_cpu_ms_for_handoff=10.0),
+            cost_model=small_op_model,
+            in_active_gpu_batch=False,
+        )[0]
+        == "cpu"
+    )
+    assert (
+        runtime.peek_start_device(
+            ex, use_uma=True, policy=AdaptiveHandoffPolicy(min_cpu_ms_for_handoff=10.0), cost_model=small_op_model, in_active_gpu_batch=True
+        )[0]
+        == "vulkan"
+    )
+
+    # 5. Once cooldown elapses and min_sticky_ops reached, probe fails -> backoff_level=1, back to gpu_sticky.
+    now_sec[0] += 0.015
+    tiny_base_model = HandoffCostModel(total_steps=real_model.total_steps, cpu_base_ms=0.01, vk_fixed_ms=1.0, vk_full_ms=1.0, mode="uma")
+    r4 = runtime.run_op("op4_fail_probe", ex, *uma_args, use_uma=True, cost_model=tiny_base_model)
+    assert r4.runtime_state_before == "cpu_probe"
+    assert r4.runtime_state_after == "gpu_sticky"
+    assert runtime.snapshot().backoff_level == 1
+
+    # 6. Verify cooldown doubled to 20 ms: at +15 ms still sticky on Vulkan.
+    now_sec[0] += 0.015
+    assert runtime.peek_start_device(ex, use_uma=True, cost_model=real_model)[0] == "vulkan"
+    r5 = runtime.run_op("op5", ex, *uma_args, use_uma=True, cost_model=real_model)
+    assert r5.start_device == "vulkan"
+    r6 = runtime.run_op("op6", ex, *uma_args, use_uma=True, cost_model=real_model)
+    assert r6.start_device == "vulkan"
+
+    # 7. After doubled cooldown (20ms), healthy probe recovers smoothly back to cpu!
+    now_sec[0] += 0.025
+    r7 = runtime.run_op("op7_healthy_probe", ex, *uma_args, use_uma=True, cost_model=fast_cpu_model)
+    assert r7.runtime_state_before == "cpu_probe"
+    assert r7.runtime_state_after == "cpu"
+    assert runtime.snapshot().backoff_level == 0
+    assert runtime.snapshot().total_recoveries == 1
+
+    # 8. Re-enter gpu_sticky, then gpu_busy=True immediately drops sticky state to CPU.
+    runtime.run_op("op8_preempt", ex, *uma_args, use_uma=True, preempt_after_ms=0.0)
+    assert runtime.state == "gpu_sticky"
+    r9 = runtime.run_op("op9_gpu_busy", ex, *uma_args, use_uma=True, gpu_busy=True, cost_model=fast_cpu_model)
+    assert r9.start_device == "cpu"
+    assert runtime.state == "cpu"
+
+
+@tilelang.testing.requires_vulkan
+@pytest.mark.parametrize("use_uma", [True, False])
+def test_handoff_pipeline_transformer_block_uma_and_staging(use_uma: bool):
+    B, H, S, D = 1, 2, 64, 32
+    M = B * S
+    hidden = H * D
+    mlp_dim = 128
+    torch.manual_seed(0)
+
+    def _make_gemm_f32(m: int, n: int, k: int, bm: int = 32, bn: int = 32, bk: int = 32):
+        @T.prim_func
+        def gemm(A: T.Tensor((m, k), "float32"), W: T.Tensor((k, n), "float32")):
+            C = T.empty((m, n), "float32")
+            with T.Kernel(T.ceildiv(n, bn), T.ceildiv(m, bm), threads=64) as (bx, by):
+                A_s = T.alloc_shared((bm, bk), "float32")
+                W_s = T.alloc_shared((bk, bn), "float32")
+                C_l = T.alloc_fragment((bm, bn), "float32")
+                T.clear(C_l)
+                for ko in T.Pipelined(T.ceildiv(k, bk), num_stages=0):
+                    T.copy(A[by * bm, ko * bk], A_s)
+                    T.copy(W[ko * bk, bx * bn], W_s)
+                    T.gemm(A_s, W_s, C_l)
+                T.copy(C_l, C[by * bm, bx * bn])
+            return C
+
+        return gemm
+
+    ex_rms1 = compile_preemptive_tile_handoff(_make_rmsnorm_kernel(M, hidden), num_cpu_threads=4)
+    ex_q = compile_preemptive_tile_handoff(_make_gemm_f32(M, hidden, hidden), num_cpu_threads=4)
+    ex_k = compile_preemptive_tile_handoff(_make_gemm_f32(M, hidden, hidden), num_cpu_threads=4)
+    ex_v = compile_preemptive_tile_handoff(_make_gemm_f32(M, hidden, hidden), num_cpu_threads=4)
+    ex_split_q = compile_preemptive_tile_handoff(_make_split_heads_kernel(B, H, S, D), num_cpu_threads=4)
+    ex_split_k = compile_preemptive_tile_handoff(_make_split_heads_kernel(B, H, S, D), num_cpu_threads=4)
+    ex_split_v = compile_preemptive_tile_handoff(_make_split_heads_kernel(B, H, S, D), num_cpu_threads=4)
+    ex_fa = compile_preemptive_tile_handoff(
+        _make_flash_attention_kernel(B, H, S, S, D, block_M=32, block_N=32, is_causal=True),
+        enable_kloop_handoff=True,
+        num_cpu_threads=4,
+    )
+    ex_merge = compile_preemptive_tile_handoff(_make_merge_heads_kernel(B, H, S, D), num_cpu_threads=4)
+    ex_oproj = compile_preemptive_tile_handoff(_make_gemm_f32(M, hidden, hidden), num_cpu_threads=4)
+    ex_res1 = compile_preemptive_tile_handoff(_make_residual_add_kernel(M, hidden), num_cpu_threads=4)
+    ex_rms2 = compile_preemptive_tile_handoff(_make_rmsnorm_kernel(M, hidden), num_cpu_threads=4)
+    ex_gate = compile_preemptive_tile_handoff(_make_gemm_f32(M, mlp_dim, hidden), num_cpu_threads=4)
+    ex_up = compile_preemptive_tile_handoff(_make_gemm_f32(M, mlp_dim, hidden), num_cpu_threads=4)
+    ex_swiglu = compile_preemptive_tile_handoff(_make_swiglu_kernel(M, mlp_dim), num_cpu_threads=4)
+    ex_down = compile_preemptive_tile_handoff(_make_gemm_f32(M, hidden, mlp_dim), num_cpu_threads=4)
+    ex_res2 = compile_preemptive_tile_handoff(_make_residual_add_kernel(M, hidden), num_cpu_threads=4)
+
+    now_sec = [0.0]
+    runtime = HandoffRuntime(
+        policy=AdaptiveHandoffPolicy(
+            mode="slowdown",
+            slowdown_threshold=1.5,
+            consecutive_slow_polls=2,
+            warmup_observe_ms=0.5,
+            min_cpu_ms_for_handoff=0.0,
+        ),
+        sticky_enter_slowdown=12.0,
+        sticky_exit_slowdown=10.0,
+        sticky_enter_preemptions=1,
+        min_sticky_ops=3,
+        sticky_cooldown_ms=20.0,
+        batch_vulkan_ops=True,
+        sticky_on_deadline=True,
+        clock=lambda: now_sec[0],
+    )
+    pipe = HandoffPipeline(runtime=runtime, use_uma=use_uma)
+    pipe.add_op("rmsnorm1", ex_rms1, ["x_flat", "w_norm1"], ["n1"])
+    pipe.add_op("q_proj", ex_q, ["n1", "wq"], ["q_flat"])
+    pipe.add_op("k_proj", ex_k, ["n1", "wk"], ["k_flat"])
+    pipe.add_op("v_proj", ex_v, ["n1", "wv"], ["v_flat"])
+    pipe.add_op("split_q", ex_split_q, ["q_flat"], ["q_4d"])
+    pipe.add_op("split_k", ex_split_k, ["k_flat"], ["k_4d"])
+    pipe.add_op("split_v", ex_split_v, ["v_flat"], ["v_4d"])
+    pipe.add_op("flashattn", ex_fa, ["q_4d", "k_4d", "v_4d"], ["attn_4d"])
+    pipe.add_op("merge_heads", ex_merge, ["attn_4d"], ["attn_flat"])
+    pipe.add_op("o_proj", ex_oproj, ["attn_flat", "wo"], ["o_flat"])
+    pipe.add_op("res1", ex_res1, ["x_flat", "o_flat"], ["h1"])
+    pipe.add_op("rmsnorm2", ex_rms2, ["h1", "w_norm2"], ["n2"])
+    pipe.add_op("gate_proj", ex_gate, ["n2", "w_gate"], ["gate_h"])
+    pipe.add_op("up_proj", ex_up, ["n2", "w_up"], ["up_h"])
+    pipe.add_op("swiglu", ex_swiglu, ["gate_h", "up_h"], ["mlp_act"])
+    pipe.add_op("down_proj", ex_down, ["mlp_act", "w_down"], ["mlp_out"])
+    pipe.add_op("res2", ex_res2, ["h1", "mlp_out"], ["out_flat"])
+    pipe.alias("x_3d", "x_flat", (B, S, hidden))
+    pipe.alias("out_3d", "out_flat", (B, S, hidden))
+
+    x_3d = torch.randn((B, S, hidden), dtype=torch.float32) * 0.5
+    weights = {
+        "w_norm1": torch.randn((hidden,), dtype=torch.float32),
+        "w_norm2": torch.randn((hidden,), dtype=torch.float32),
+        "wq": torch.randn((hidden, hidden), dtype=torch.float32) * (1.0 / math.sqrt(hidden)),
+        "wk": torch.randn((hidden, hidden), dtype=torch.float32) * (1.0 / math.sqrt(hidden)),
+        "wv": torch.randn((hidden, hidden), dtype=torch.float32) * (1.0 / math.sqrt(hidden)),
+        "wo": torch.randn((hidden, hidden), dtype=torch.float32) * (1.0 / math.sqrt(hidden)),
+        "w_gate": torch.randn((hidden, mlp_dim), dtype=torch.float32) * (1.0 / math.sqrt(hidden)),
+        "w_up": torch.randn((hidden, mlp_dim), dtype=torch.float32) * (1.0 / math.sqrt(hidden)),
+        "w_down": torch.randn((mlp_dim, hidden), dtype=torch.float32) * (1.0 / math.sqrt(mlp_dim)),
+    }
+
+    if use_uma:
+        slots = pipe.prepare_uma(weights)
+        assert slots["x_3d"].cpu_tensor.data_ptr() == slots["x_flat"].cpu_tensor.data_ptr()
+        assert slots["out_3d"].cpu_tensor.data_ptr() == slots["out_flat"].cpu_tensor.data_ptr()
+        assert ex_q._uma_pairs[0].cpu_tensor.data_ptr() == slots["n1"].cpu_tensor.data_ptr()
+        assert ex_fa._uma_pairs[0].cpu_tensor.data_ptr() == slots["q_4d"].cpu_tensor.data_ptr()
+    else:
+        slots = pipe.prepare_staging(weights)
+        assert slots["out_3d"].data_ptr() == slots["out_flat"].data_ptr()
+
+    # PyTorch reference Transformer Block
+    def _ref_block(x_in_3d: torch.Tensor) -> torch.Tensor:
+        x_2d = x_in_3d.reshape(M, hidden)
+        n1 = x_2d * torch.rsqrt((x_2d * x_2d).mean(dim=-1, keepdim=True) + 1e-6) * weights["w_norm1"]
+        q = (n1 @ weights["wq"]).reshape(B, S, H, D).permute(0, 2, 1, 3)
+        k = (n1 @ weights["wk"]).reshape(B, S, H, D).permute(0, 2, 1, 3)
+        v = (n1 @ weights["wv"]).reshape(B, S, H, D).permute(0, 2, 1, 3)
+        sc = torch.einsum("bhqd,bhkd->bhqk", q, k) / math.sqrt(D)
+        mask = torch.tril(torch.ones((S, S), dtype=torch.bool))
+        sc = sc.masked_fill(~mask, float("-inf"))
+        attn = torch.einsum("bhqk,bhkd->bhqd", torch.softmax(sc, dim=-1), v)
+        attn_flat = attn.permute(0, 2, 1, 3).reshape(M, hidden)
+        h1 = x_2d + attn_flat @ weights["wo"]
+        n2 = h1 * torch.rsqrt((h1 * h1).mean(dim=-1, keepdim=True) + 1e-6) * weights["w_norm2"]
+        mlp = (torch.nn.functional.silu(n2 @ weights["w_gate"]) * (n2 @ weights["w_up"])) @ weights["w_down"]
+        return (h1 + mlp).reshape(B, S, hidden)
+
+    ref_out = _ref_block(x_3d)
+    pipe.calibrate(warmup=2, runs=3)
+
+    # 1. Healthy execution on CPU
+    res_cpu = pipe.run({"x_3d": x_3d}, outputs=["out_3d"])
+    assert res_cpu.num_cpu_only_ops == 17
+    assert res_cpu.num_gpu_sticky_ops == 0
+    torch.testing.assert_close(res_cpu.outputs["out_3d"], ref_out, rtol=1e-3, atol=1e-3)
+
+    # 2. Mid-block preemption on q_proj triggers sticky GPU + batched Vulkan command buffer across downstream ops.
+    res_sticky = pipe.run(
+        {"x_3d": x_3d},
+        outputs=["out_3d"],
+        op_overrides={"q_proj": {"preempt_after_ms": 0.0}},
+    )
+    assert res_sticky.num_preempted_ops == 1
+    assert res_sticky.num_gpu_sticky_ops == 15
+    assert res_sticky.final_runtime_state == "gpu_sticky"
+    if use_uma:
+        assert any(r.deferred_vulkan_sync for r in res_sticky.op_records)
+    torch.testing.assert_close(res_sticky.outputs["out_3d"], ref_out, rtol=1e-3, atol=1e-3)
+
+    # 3. Cooldown elapses -> next pipeline execution probes on CPU and smoothly recovers to CPU.
+    now_sec[0] += 0.050
+    res_rec = pipe.run({"x_3d": x_3d}, outputs=["out_3d"])
+    assert res_rec.num_cpu_probe_ops >= 1
+    assert res_rec.num_cpu_only_ops == 17
+    assert res_rec.final_runtime_state == "cpu"
+    torch.testing.assert_close(res_rec.outputs["out_3d"], ref_out, rtol=1e-3, atol=1e-3)
 
 
 if __name__ == "__main__":

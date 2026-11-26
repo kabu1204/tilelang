@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+import math
 from typing import Any
 
 from tilelang import tvm
@@ -43,6 +44,29 @@ class UMABufferPair:
     shape: tuple[int, ...]
     dtype: str
     device_id: int = 0
+    _owner: UMABufferPair | None = None
+
+    def view(self, shape: Sequence[int]) -> UMABufferPair:
+        """Return a zero-copy reshaped view sharing the underlying physical UMA storage."""
+        new_shape = tuple(int(dim) for dim in shape)
+        if any(dim <= 0 for dim in new_shape):
+            raise ValueError(f"UMA view dimensions must all be positive, got {new_shape}")
+        if math.prod(new_shape) != math.prod(self.shape):
+            raise ValueError(
+                f"Cannot view UMA tensor of shape {self.shape} ({math.prod(self.shape)} elems) "
+                f"as {new_shape} ({math.prod(new_shape)} elems)"
+            )
+        cpu_view = self.cpu_tensor.view(*new_shape)
+        vk_view = self.vk_tensor._create_view(new_shape, self.dtype, 0)
+        return UMABufferPair(
+            cpu_tensor=cpu_view,
+            vk_tensor=vk_view,
+            _cpu_tvm_tensor=self._cpu_tvm_tensor,
+            shape=new_shape,
+            dtype=self.dtype,
+            device_id=self.device_id,
+            _owner=self._owner or self,
+        )
 
 
 def query_vulkan_uma_support(device_id: int = 0) -> dict[str, Any]:

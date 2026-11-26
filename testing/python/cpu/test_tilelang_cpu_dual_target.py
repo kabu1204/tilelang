@@ -181,5 +181,149 @@ def test_cpu_gemm_subregion_and_mixed_precision():
             torch.testing.assert_close(k16(a16, b16), ref16, rtol=2e-2, atol=2e-2)
 
 
+def test_single_source_flash_attention_cpu_and_vulkan():
+    B, H, Sq, Skv, D = 1, 2, 64, 128, 32
+    block_M, block_N = 32, 32
+    scale = (1.0 / D) ** 0.5 * 1.44269504
+
+    def _make_fa(dtype: str, is_causal: bool):
+        @T.prim_func
+        def flashattn(
+            Q: T.Tensor((B, H, Sq, D), dtype),
+            K: T.Tensor((B, H, Skv, D), dtype),
+            V: T.Tensor((B, H, Skv, D), dtype),
+            O: T.Tensor((B, H, Sq, D), dtype),
+        ):
+            with T.Kernel(T.ceildiv(Sq, block_M), H, B, threads=64) as (bx, by, bz):
+                Q_shared = T.alloc_shared((block_M, D), dtype)
+                K_shared = T.alloc_shared((block_N, D), dtype)
+                V_shared = T.alloc_shared((block_N, D), dtype)
+                P_shared = T.alloc_shared((block_M, block_N), dtype)
+                acc_s = T.alloc_fragment((block_M, block_N), "float32")
+                acc_o = T.alloc_fragment((block_M, D), "float32")
+                scores_max = T.alloc_fragment((block_M,), "float32")
+                scores_max_prev = T.alloc_fragment((block_M,), "float32")
+                scores_scale = T.alloc_fragment((block_M,), "float32")
+                scores_sum = T.alloc_fragment((block_M,), "float32")
+                logsum = T.alloc_fragment((block_M,), "float32")
+
+                T.copy(Q[bz, by, bx * block_M : (bx + 1) * block_M, :], Q_shared)
+                T.fill(acc_o, 0)
+                T.fill(logsum, 0)
+                T.fill(scores_max, -T.infinity("float32"))
+
+                for k in T.Pipelined(T.ceildiv(Skv, block_N), num_stages=0):
+                    T.copy(K[bz, by, k * block_N : (k + 1) * block_N, :], K_shared)
+                    T.clear(acc_s)
+                    T.gemm(Q_shared, K_shared, acc_s, transpose_B=True)
+                    if is_causal:
+                        for i, j in T.Parallel(block_M, block_N):
+                            q_idx = bx * block_M + i + (Skv - Sq)
+                            k_idx = k * block_N + j
+                            acc_s[i, j] = T.if_then_else(q_idx >= k_idx, acc_s[i, j], -1e9)
+
+                    T.copy(scores_max, scores_max_prev)
+                    T.fill(scores_max, -T.infinity("float32"))
+                    T.reduce_max(acc_s, scores_max, dim=1, clear=False)
+                    for i in T.Parallel(block_M):
+                        scores_max[i] = T.max(scores_max[i], scores_max_prev[i])
+                    for i in T.Parallel(block_M):
+                        scores_scale[i] = T.exp2(scores_max_prev[i] * scale - scores_max[i] * scale)
+                    for i, j in T.Parallel(block_M, block_N):
+                        acc_s[i, j] = T.exp2(acc_s[i, j] * scale - scores_max[i] * scale)
+                    T.reduce_sum(acc_s, scores_sum, dim=1)
+                    for i in T.Parallel(block_M):
+                        logsum[i] = logsum[i] * scores_scale[i] + scores_sum[i]
+                    for i, j in T.Parallel(block_M, D):
+                        acc_o[i, j] *= scores_scale[i]
+
+                    T.copy(acc_s, P_shared)
+                    T.copy(V[bz, by, k * block_N : (k + 1) * block_N, :], V_shared)
+                    T.gemm(P_shared, V_shared, acc_o)
+
+                for i, j in T.Parallel(block_M, D):
+                    acc_o[i, j] /= logsum[i]
+                T.copy(acc_o, O[bz, by, bx * block_M : (bx + 1) * block_M, :])
+
+        return flashattn
+
+    torch.manual_seed(0)
+    for dtype, rtol, atol in [("float32", 1e-4, 1e-4), ("float16", 1e-2, 1e-2)]:
+        tdt = getattr(torch, dtype)
+        Q = torch.randn((B, H, Sq, D), dtype=tdt)
+        K = torch.randn((B, H, Skv, D), dtype=tdt)
+        V = torch.randn((B, H, Skv, D), dtype=tdt)
+        for is_causal in (False, True):
+            scores = torch.einsum("bhqd,bhkd->bhqk", Q.float(), K.float()) / (D**0.5)
+            if is_causal:
+                mask = torch.tril(torch.ones((Sq, Skv), dtype=torch.bool), diagonal=Skv - Sq)
+                scores = scores.masked_fill(~mask, float("-inf"))
+            ref = torch.einsum("bhqk,bhkd->bhqd", torch.softmax(scores, dim=-1), V.float()).to(tdt)
+
+            func = _make_fa(dtype, is_causal)
+            cpu_kernel = tilelang.compile(func, out_idx=[3], target="c", execution_backend="cython")
+            out_cpu = cpu_kernel(Q, K, V)
+            torch.testing.assert_close(out_cpu, ref, rtol=rtol, atol=atol)
+
+            if _has_vulkan_runtime():
+                vk_kernel = tilelang.compile(func, out_idx=[3], target="vulkan", execution_backend="tvm_ffi")
+                out_vk = vk_kernel(Q, K, V)
+                torch.testing.assert_close(out_vk, ref, rtol=rtol, atol=atol)
+                torch.testing.assert_close(out_cpu, out_vk, rtol=rtol, atol=atol)
+
+
+def test_single_source_rmsnorm_and_swiglu_cpu_and_vulkan():
+    M, D = 64, 64
+    block_M = 16
+
+    @T.prim_func
+    def rmsnorm(X: T.Tensor((M, D), "float32"), W: T.Tensor((D,), "float32"), Y: T.Tensor((M, D), "float32")):
+        with T.Kernel(T.ceildiv(M, block_M), threads=64) as (bx,):
+            x_frag = T.alloc_fragment((block_M, D), "float32")
+            sq_frag = T.alloc_fragment((block_M, D), "float32")
+            sum_frag = T.alloc_fragment((block_M,), "float32")
+            w_shared = T.alloc_shared((D,), "float32")
+            T.copy(X[bx * block_M : (bx + 1) * block_M, :], x_frag)
+            T.copy(W, w_shared)
+            for i, j in T.Parallel(block_M, D):
+                sq_frag[i, j] = x_frag[i, j] * x_frag[i, j]
+            T.reduce_sum(sq_frag, sum_frag, dim=1)
+            for i, j in T.Parallel(block_M, D):
+                x_frag[i, j] = x_frag[i, j] * T.rsqrt(sum_frag[i] / float(D) + 1e-6) * w_shared[j]
+            T.copy(x_frag, Y[bx * block_M : (bx + 1) * block_M, :])
+
+    @T.prim_func
+    def swiglu(Gate: T.Tensor((M, D), "float32"), Up: T.Tensor((M, D), "float32"), Out: T.Tensor((M, D), "float32")):
+        with T.Kernel(T.ceildiv(M, block_M), threads=64) as (bx,):
+            g_frag = T.alloc_fragment((block_M, D), "float32")
+            u_frag = T.alloc_fragment((block_M, D), "float32")
+            T.copy(Gate[bx * block_M : (bx + 1) * block_M, :], g_frag)
+            T.copy(Up[bx * block_M : (bx + 1) * block_M, :], u_frag)
+            for i, j in T.Parallel(block_M, D):
+                g = g_frag[i, j]
+                g_frag[i, j] = (g / (1.0 + T.exp(-g))) * u_frag[i, j]
+            T.copy(g_frag, Out[bx * block_M : (bx + 1) * block_M, :])
+
+    torch.manual_seed(0)
+    X = torch.randn((M, D), dtype=torch.float32)
+    W = torch.randn((D,), dtype=torch.float32)
+    rms_ref = X * torch.rsqrt((X * X).mean(dim=-1, keepdim=True) + 1e-6) * W
+
+    G = torch.randn((M, D), dtype=torch.float32)
+    U = torch.randn((M, D), dtype=torch.float32)
+    swi_ref = torch.nn.functional.silu(G) * U
+
+    rms_cpu = tilelang.compile(rmsnorm, out_idx=[2], target="c", execution_backend="cython")
+    swi_cpu = tilelang.compile(swiglu, out_idx=[2], target="c", execution_backend="cython")
+    torch.testing.assert_close(rms_cpu(X, W), rms_ref, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(swi_cpu(G, U), swi_ref, rtol=1e-4, atol=1e-4)
+
+    if _has_vulkan_runtime():
+        rms_vk = tilelang.compile(rmsnorm, out_idx=[2], target="vulkan", execution_backend="tvm_ffi")
+        swi_vk = tilelang.compile(swiglu, out_idx=[2], target="vulkan", execution_backend="tvm_ffi")
+        torch.testing.assert_close(rms_vk(X, W), rms_ref, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(swi_vk(G, U), swi_ref, rtol=1e-4, atol=1e-4)
+
+
 if __name__ == "__main__":
     tilelang.testing.main()

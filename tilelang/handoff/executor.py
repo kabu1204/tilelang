@@ -21,6 +21,7 @@ from .analysis import (
     KernelGridInfo,
     OutputTileSpec,
     ReductionLoopInfo,
+    StateBufferSpec,
     TargetLike,
     _to_int_shape,
     inspect_kernel_grid,
@@ -76,6 +77,8 @@ class HandoffResult:
     num_cpu_threads: int = 1
     partial_tiles_resumed: int = 0
     overlapped_gpu: bool = False
+    start_device: Literal["cpu", "vulkan"] = "cpu"
+    deferred_vulkan_sync: bool = False
 
     @property
     def output(self) -> Any:
@@ -129,18 +132,58 @@ class PreemptiveTileHandoffExecutor:
         self._vk_tensors: dict[int, Any] = {}
         self._band_staging: dict[tuple[tuple[int, ...], str], Any] = {}
         self._prestaged: bool = False
-        self._partial_acc_cpu: Any = None
-        self._partial_acc_vk: Any = None
+        self._partial_states_cpu: list[Any] = []
+        self._partial_states_vk: list[Any] = []
         self._resume_meta_cpu: Any = None
         self._resume_meta_vk: Any = None
         self._uma_pairs: dict[int, UMABufferPair] = {}
         self._uma_full_args: list[Any] | None = None
-        self._partial_acc_uma: UMABufferPair | None = None
+        self._partial_states_uma: list[UMABufferPair] = []
         self._resume_meta_uma: UMABufferPair | None = None
         self._uma_prepared: bool = False
         self._vulkan_warmed_up: bool = False
         self._vk_ffi_fn: Any = None
         self._cost_models: dict[tuple[ExecutionMode, int], HandoffCostModel] = {}
+
+    @property
+    def _partial_acc_cpu(self) -> Any:
+        return self._partial_states_cpu[0] if self._partial_states_cpu else None
+
+    @property
+    def _partial_acc_vk(self) -> Any:
+        return self._partial_states_vk[0] if self._partial_states_vk else None
+
+    @property
+    def _partial_acc_uma(self) -> UMABufferPair | None:
+        return self._partial_states_uma[0] if self._partial_states_uma else None
+
+    def _state_specs(self) -> tuple[StateBufferSpec, ...]:
+        if not self.kloop_enabled or self.reduction_info is None:
+            return ()
+        return self.reduction_info.state_buffers
+
+    def _state_slot_shape(self, spec: StateBufferSpec) -> tuple[int, ...]:
+        return (self.num_cpu_threads, *spec.shape) if self._multicore_enabled else spec.shape
+
+    def _state_total_bytes(self, spec: StateBufferSpec) -> int:
+        slots = self.num_cpu_threads if self._multicore_enabled else 1
+        return slots * spec.nbytes
+
+    def _validate_uma_pair(self, param_idx: int, pair: UMABufferPair) -> None:
+        if not isinstance(pair, UMABufferPair):
+            raise TypeError(f"Expected UMABufferPair at parameter index {param_idx}, got {type(pair)}")
+        buf = self.orig_func.buffer_map[self.orig_func.params[param_idx]]
+        expected_shape = _to_int_shape(buf.shape)
+        expected_dtype = str(buf.dtype)
+        if pair.shape != expected_shape or pair.dtype != expected_dtype:
+            raise ValueError(
+                f"UMABufferPair mismatch for parameter {param_idx} ({buf.name}): "
+                f"expected shape={expected_shape}, dtype={expected_dtype}; got shape={pair.shape}, dtype={pair.dtype}"
+            )
+        if pair.device_id != self.vulkan_device_id:
+            raise ValueError(
+                f"UMABufferPair device_id mismatch for parameter {param_idx}: expected {self.vulkan_device_id}, got {pair.device_id}"
+            )
 
     def _get_vk_ffi_func(self) -> Any:
         """Return and cache the raw C++ ``tvm.ffi.Function`` entry point for ``self.vulkan_kernel``."""
@@ -164,13 +207,15 @@ class PreemptiveTileHandoffExecutor:
             if pair is None or pair.shape != shape or pair.dtype != dtype:
                 self._uma_pairs[idx] = alloc_uma_tensor_pair(shape, dtype, device_id=self.vulkan_device_id)
 
-        if self.kloop_enabled and self._partial_acc_uma is None:
-            assert self.reduction_info is not None
-            self._partial_acc_uma = alloc_uma_tensor_pair(
-                self._partial_acc_shape(),
-                self.reduction_info.acc_dtype,
-                device_id=self.vulkan_device_id,
-            )
+        if self.kloop_enabled and not self._partial_states_uma:
+            for spec in self._state_specs():
+                self._partial_states_uma.append(
+                    alloc_uma_tensor_pair(
+                        self._state_slot_shape(spec),
+                        spec.dtype,
+                        device_id=self.vulkan_device_id,
+                    )
+                )
         if self.kloop_enabled and self._multicore_enabled and self._resume_meta_uma is None:
             self._resume_meta_uma = alloc_uma_tensor_pair(
                 (self.num_cpu_threads, 3),
@@ -196,13 +241,13 @@ class PreemptiveTileHandoffExecutor:
         if target_uma:
             self._ensure_uma_buffers()
             vk_map = {idx: pair.vk_tensor for idx, pair in self._uma_pairs.items()}
-            partial_vk = self._partial_acc_uma.vk_tensor if self._partial_acc_uma is not None else None
+            partial_vks = [pair.vk_tensor for pair in self._partial_states_uma]
             resume_vk = self._resume_meta_uma.vk_tensor if self._resume_meta_uma is not None else None
         else:
             self._ensure_vk_tensors(())
             self._ensure_partial_acc_staging()
             vk_map = self._vk_tensors
-            partial_vk = self._partial_acc_vk
+            partial_vks = list(self._partial_states_vk)
             resume_vk = self._resume_meta_vk
 
         vk_call_args: list[Any] = []
@@ -215,9 +260,9 @@ class PreemptiveTileHandoffExecutor:
         total_tiles = self.grid_info.total_tiles
         t0 = time.perf_counter()
         if self.kloop_enabled and self._multicore_enabled:
-            self.vulkan_kernel(*vk_call_args, partial_vk, resume_vk, 0, total_tiles, 1)
+            self.vulkan_kernel(*vk_call_args, *partial_vks, resume_vk, 0, total_tiles, 1)
         elif self.kloop_enabled:
-            self.vulkan_kernel(*vk_call_args, partial_vk, total_tiles, 1, 0)
+            self.vulkan_kernel(*vk_call_args, *partial_vks, total_tiles, 1, 0)
         else:
             self.vulkan_kernel(*vk_call_args, total_tiles, 1)
 
@@ -229,17 +274,6 @@ class PreemptiveTileHandoffExecutor:
         self._get_vk_ffi_func()
         self._vulkan_warmed_up = True
         return elapsed_ms
-
-    def _partial_acc_shape(self) -> tuple[int, ...]:
-        assert self.reduction_info is not None
-        if self._multicore_enabled:
-            return (self.num_cpu_threads, *self.reduction_info.acc_shape)
-        return self.reduction_info.acc_shape
-
-    def _partial_acc_bytes(self) -> int:
-        assert self.reduction_info is not None
-        slots = self.num_cpu_threads if self._multicore_enabled else 1
-        return slots * self.reduction_info.acc_bytes
 
     def _resolve_active_threads(self, num_cpu_threads: int | None) -> int:
         if num_cpu_threads is None:
@@ -320,22 +354,29 @@ class PreemptiveTileHandoffExecutor:
 
         if not self.kloop_enabled:
             return
-        assert self.reduction_info is not None
-        acc_shape = self._partial_acc_shape()
-        if self._partial_acc_cpu is None:
-            torch_dtype = getattr(torch, self.reduction_info.acc_dtype)
-            self._partial_acc_cpu = torch.zeros(acc_shape, dtype=torch_dtype, device="cpu")
-        if self._partial_acc_vk is None:
-            self._partial_acc_vk = tvm.runtime.empty(
-                acc_shape,
-                self.reduction_info.acc_dtype,
-                self.vulkan_device,
-            )
+        specs = self._state_specs()
+        if len(self._partial_states_cpu) != len(specs):
+            self._partial_states_cpu = [
+                torch.zeros(self._state_slot_shape(spec), dtype=getattr(torch, spec.dtype), device="cpu") for spec in specs
+            ]
+        if len(self._partial_states_vk) != len(specs):
+            self._partial_states_vk = [tvm.runtime.empty(self._state_slot_shape(spec), spec.dtype, self.vulkan_device) for spec in specs]
         if self._multicore_enabled:
             if self._resume_meta_cpu is None:
                 self._resume_meta_cpu = torch.zeros((self.num_cpu_threads, 3), dtype=torch.int32, device="cpu")
             if self._resume_meta_vk is None:
                 self._resume_meta_vk = tvm.runtime.empty((self.num_cpu_threads, 3), "int32", self.vulkan_device)
+
+    def _upload_partial_states_to_vulkan(self) -> None:
+        """Copy all loop-carried partial state buffers from host staging into Vulkan."""
+        for spec, cpu_buf, vk_buf in zip(self._state_specs(), self._partial_states_cpu, self._partial_states_vk):
+            nbytes = self._state_total_bytes(spec)
+            if nbytes > 0:
+                tvm.runtime._ffi_api.TVMTensorCopyFromBytes(
+                    vk_buf,
+                    ctypes.c_void_p(cpu_buf.data_ptr()),
+                    nbytes,
+                )
 
     def _upload_inputs_to_vulkan(self, full_args: Sequence[Any]) -> float:
         """Upload all non-output tensor arguments from host memory to Vulkan device buffers."""
@@ -367,6 +408,79 @@ class PreemptiveTileHandoffExecutor:
             self.warmup_vulkan(*full_args, use_uma=False)
         return upload_ms
 
+    def bind_uma(
+        self,
+        bindings: dict[int, Any] | Sequence[Any],
+        *,
+        warmup_vulkan: bool = True,
+    ) -> list[Any]:
+        """Bind external ``UMABufferPair`` tensors by parameter index or positional order without copying."""
+        if not self.vulkan_device.exist:
+            raise RuntimeError(f"Vulkan device {self.vulkan_device_id} is not available for UMA binding")
+
+        n_total = len(self._orig_params)
+        n_outs = len(self.grid_info.out_indices)
+        n_inputs = n_total - n_outs
+        if isinstance(bindings, dict):
+            items = list(bindings.items())
+        elif len(bindings) == n_total:
+            items = list(enumerate(bindings))
+        elif len(bindings) == n_inputs:
+            in_indices = [idx for idx in range(n_total) if idx not in self._out_idx_set]
+            items = list(zip(in_indices, bindings))
+        else:
+            raise ValueError(f"Expected dict, {n_inputs} input bindings, or {n_total} full bindings; got {len(bindings)}")
+
+        scalar_vals: dict[int, Any] = {}
+        for idx, val in items:
+            if idx < 0 or idx >= n_total:
+                raise ValueError(f"Parameter index {idx} out of range [0, {n_total})")
+            kparam = self._orig_params[idx]
+            if kparam.is_scalar():
+                scalar_vals[idx] = val
+            elif val is not None:
+                self._validate_uma_pair(idx, val)
+                self._uma_pairs[idx] = val
+
+        self._ensure_uma_buffers()
+        uma_full_args: list[Any] = [None] * n_total
+        for idx, kparam in enumerate(self._orig_params):
+            if kparam.is_scalar():
+                uma_full_args[idx] = scalar_vals.get(idx, 0.0 if "float" in str(kparam.dtype) else 0)
+            else:
+                uma_full_args[idx] = self._uma_pairs[idx].cpu_tensor
+
+        self._uma_full_args = uma_full_args
+        self._uma_prepared = True
+        if warmup_vulkan and not self._vulkan_warmed_up:
+            self.warmup_vulkan(use_uma=True)
+        return list(uma_full_args)
+
+    def _normalize_uma_or_tensor_args(self, args: tuple[Any, ...]) -> tuple[list[Any], dict[int, UMABufferPair]]:
+        """Unwrap ``UMABufferPair`` arguments and record zero-copy parameter bindings."""
+        n_total = len(self._orig_params)
+        n_outs = len(self.grid_info.out_indices)
+        n_inputs = n_total - n_outs
+        if len(args) == n_total:
+            param_indices = list(range(n_total))
+        elif len(args) == n_inputs:
+            param_indices = [idx for idx in range(n_total) if idx not in self._out_idx_set]
+        else:
+            raise ValueError(f"Expected {n_inputs} input args (or {n_total} full args including outputs), got {len(args)}")
+
+        raw_args: list[Any] = []
+        bound_pairs: dict[int, UMABufferPair] = {}
+        for idx, arg in zip(param_indices, args):
+            if isinstance(arg, UMABufferPair):
+                if self._orig_params[idx].is_scalar():
+                    raise TypeError(f"Expected scalar argument at index {idx}, got UMABufferPair")
+                self._validate_uma_pair(idx, arg)
+                bound_pairs[idx] = arg
+                raw_args.append(arg.cpu_tensor)
+            else:
+                raw_args.append(arg)
+        return raw_args, bound_pairs
+
     def prepare_uma(self, *args: Any, warmup_vulkan: bool = True) -> list[Any]:
         """Allocate zero-copy Vulkan UMA shared buffers and populate input tensors.
 
@@ -376,7 +490,10 @@ class PreemptiveTileHandoffExecutor:
         """
         if not self.vulkan_device.exist:
             raise RuntimeError(f"Vulkan device {self.vulkan_device_id} is not available for UMA allocation")
-        full_args, _ = self._unpack_call_args(args)
+        raw_args, bound_pairs = self._normalize_uma_or_tensor_args(args)
+        for idx, pair in bound_pairs.items():
+            self._uma_pairs[idx] = pair
+        full_args, _ = self._unpack_call_args(tuple(raw_args))
         self._ensure_uma_buffers()
         uma_full_args: list[Any] = [None] * len(self._orig_params)
 
@@ -404,6 +521,18 @@ class PreemptiveTileHandoffExecutor:
             buf = torch.empty(shape, dtype=torch_dtype, device="cpu")
             self._band_staging[key] = buf
         return buf
+
+    @staticmethod
+    def _slab_elem_range(spec: OutputTileSpec, pid: int) -> tuple[int, int]:
+        assert spec.tile_n is not None and spec.slab_dim_extent is not None and spec.slab_inner_elems is not None
+        outer = pid // spec.gx
+        bx = pid % spec.gx
+        dim_ext = spec.slab_dim_extent
+        inner = spec.slab_inner_elems
+        step = spec.tile_n
+        s0 = (outer * dim_ext + min(bx * step, dim_ext)) * inner
+        s1 = (outer * dim_ext + min((bx + 1) * step, dim_ext)) * inner
+        return s0, s1
 
     def _copyback_output_tail(
         self,
@@ -438,6 +567,21 @@ class PreemptiveTileHandoffExecutor:
             byte_offset = elem_start * spec.itemsize
             nbytes = spec.total_bytes - byte_offset
             view = vk_tensor._create_view((spec.shape[0] - elem_start,), spec.dtype, byte_offset)
+            tvm.runtime._ffi_api.TVMTensorCopyToBytes(
+                view,
+                ctypes.c_void_p(cpu_tensor.data_ptr() + byte_offset),
+                nbytes,
+            )
+            return
+
+        if spec.mode == "contiguous_slabs":
+            elem_start, _ = self._slab_elem_range(spec, k)
+            total_elems = spec.total_bytes // spec.itemsize
+            if elem_start >= total_elems:
+                return
+            byte_offset = elem_start * spec.itemsize
+            nbytes = spec.total_bytes - byte_offset
+            view = vk_tensor._create_view((total_elems - elem_start,), spec.dtype, byte_offset)
             tvm.runtime._ffi_api.TVMTensorCopyToBytes(
                 view,
                 ctypes.c_void_p(cpu_tensor.data_ptr() + byte_offset),
@@ -550,6 +694,29 @@ class PreemptiveTileHandoffExecutor:
             )
             return
 
+        if spec.mode == "contiguous_slabs":
+            for pid in resume_pids:
+                if pid < 0 or pid >= total_tiles or pid >= tail_start:
+                    continue
+                s0, s1 = self._slab_elem_range(spec, pid)
+                if s1 <= s0:
+                    continue
+                off = s0 * spec.itemsize
+                view = vk_tensor._create_view((s1 - s0,), spec.dtype, off)
+                tvm.runtime._ffi_api.TVMTensorCopyToBytes(
+                    view,
+                    ctypes.c_void_p(cpu_tensor.data_ptr() + off),
+                    (s1 - s0) * spec.itemsize,
+                )
+            self._copyback_output_tail(
+                spec=spec,
+                cpu_tensor=cpu_tensor,
+                vk_tensor=vk_tensor,
+                k=tail_start,
+                total_tiles=total_tiles,
+            )
+            return
+
         # spec.mode == "row_major_2d"
         assert spec.tile_m is not None and spec.tile_n is not None
         rows, cols = spec.shape
@@ -624,7 +791,10 @@ class PreemptiveTileHandoffExecutor:
             outputs = [full_args[idx] for idx in self.grid_info.out_indices]
             return full_args, outputs, []
 
-        caller_args, caller_outputs = self._unpack_call_args(args)
+        raw_args, bound_pairs = self._normalize_uma_or_tensor_args(args)
+        for idx, pair in bound_pairs.items():
+            self._uma_pairs[idx] = pair
+        caller_args, caller_outputs = self._unpack_call_args(tuple(raw_args))
         uma_full_args = self.prepare_uma(*caller_args)
         external_outputs: list[tuple[int, Any]] = []
         for idx in self.grid_info.out_indices:
@@ -648,11 +818,11 @@ class PreemptiveTileHandoffExecutor:
         t0 = time.perf_counter()
         if self.kloop_enabled:
             if use_uma:
-                assert self._partial_acc_uma is not None
-                partial_acc_cpu = self._partial_acc_uma.cpu_tensor
+                assert len(self._partial_states_uma) == len(self._state_specs())
+                partial_cpus = [pair.cpu_tensor for pair in self._partial_states_uma]
             else:
                 self._ensure_partial_acc_staging()
-                partial_acc_cpu = self._partial_acc_cpu
+                partial_cpus = list(self._partial_states_cpu)
             progress_tensor = torch.zeros((1,), dtype=torch.int64, device="cpu")
             if self._multicore_enabled:
                 next_tile_tensor = torch.zeros((1,), dtype=torch.int32, device="cpu")
@@ -661,7 +831,7 @@ class PreemptiveTileHandoffExecutor:
                 worker_state_tensor[:, 1] = 0
                 self.cpu_kernel(
                     *full_args,
-                    partial_acc_cpu,
+                    *partial_cpus,
                     worker_state_tensor,
                     cpu_tile_end,
                     k_split_tile,
@@ -678,7 +848,7 @@ class PreemptiveTileHandoffExecutor:
                 completed_k_tensor = torch.zeros((1,), dtype=torch.int32, device="cpu")
                 self.cpu_kernel(
                     *full_args,
-                    partial_acc_cpu,
+                    *partial_cpus,
                     0,
                     cpu_tile_end,
                     k_split_tile,
@@ -706,63 +876,68 @@ class PreemptiveTileHandoffExecutor:
                 self.cpu_kernel(*full_args, 0, cpu_tile_end, flag_tensor, completed_tensor)
         return (time.perf_counter() - t0) * 1000.0
 
-    def _run_vk_slice(
+    def _dispatch_vulkan_slice(
         self,
         full_args: Sequence[Any],
         cpu_tiles: int,
         completed_k: int,
         mode: ExecutionMode,
-    ) -> float:
+        *,
+        defer_sync: bool = False,
+    ) -> tuple[float, float, float, bool]:
+        """Dispatch Vulkan slice ``[cpu_tiles, total_tiles)`` and return ``(up_ms, kern_ms, cb_ms, deferred)``."""
         total_tiles = self.grid_info.total_tiles
         gpu_tiles = max(0, total_tiles - cpu_tiles)
         if gpu_tiles <= 0:
-            return 0.0
+            return 0.0, 0.0, 0.0, False
 
-        t0 = time.perf_counter()
         mc_kloop = self._multicore_enabled and self.kloop_enabled
         num_resume = 1 if (mc_kloop and completed_k > 0) else 0
         tail_start = total_tiles if num_resume > 0 else cpu_tiles
         resume_pids = [cpu_tiles] if num_resume > 0 else []
 
         if mode == "uma":
+            partial_vks = [pair.vk_tensor for pair in self._partial_states_uma]
             vk_call_args = [
                 full_args[idx] if kparam.is_scalar() else self._uma_pairs[idx].vk_tensor for idx, kparam in enumerate(self._orig_params)
             ]
+            t_vk0 = time.perf_counter()
             if mc_kloop:
-                assert self._partial_acc_uma is not None and self._resume_meta_uma is not None
+                assert len(partial_vks) == len(self._state_specs()) and self._resume_meta_uma is not None
                 if num_resume > 0:
                     self._resume_meta_uma.cpu_tensor[0, 0] = cpu_tiles
                     self._resume_meta_uma.cpu_tensor[0, 1] = completed_k
                     self._resume_meta_uma.cpu_tensor[0, 2] = 0
                 self.vulkan_kernel(
                     *vk_call_args,
-                    self._partial_acc_uma.vk_tensor,
+                    *partial_vks,
                     self._resume_meta_uma.vk_tensor,
                     num_resume,
                     tail_start,
                     gpu_tiles,
                 )
             elif self.kloop_enabled:
-                assert self._partial_acc_uma is not None
-                self.vulkan_kernel(*vk_call_args, self._partial_acc_uma.vk_tensor, cpu_tiles, gpu_tiles, completed_k)
+                assert len(partial_vks) == len(self._state_specs())
+                self.vulkan_kernel(*vk_call_args, *partial_vks, cpu_tiles, gpu_tiles, completed_k)
             else:
                 self.vulkan_kernel(*vk_call_args, cpu_tiles, gpu_tiles)
-            sync_vulkan_uma(self.vulkan_device_id)
-            return (time.perf_counter() - t0) * 1000.0
 
+            if not defer_sync:
+                sync_vulkan_uma(self.vulkan_device_id)
+            vk_kernel_ms = (time.perf_counter() - t_vk0) * 1000.0
+            self._vulkan_warmed_up = True
+            return 0.0, vk_kernel_ms, 0.0, bool(defer_sync)
+
+        vk_upload_ms = 0.0
         if mode == "ondemand":
-            self._upload_inputs_to_vulkan(full_args)
+            vk_upload_ms = self._upload_inputs_to_vulkan(full_args)
         else:
             self._ensure_vk_tensors(full_args)
             self._ensure_partial_acc_staging()
 
         if self.kloop_enabled and completed_k > 0:
-            assert self.reduction_info is not None
-            tvm.runtime._ffi_api.TVMTensorCopyFromBytes(
-                self._partial_acc_vk,
-                ctypes.c_void_p(self._partial_acc_cpu.data_ptr()),
-                self._partial_acc_bytes(),
-            )
+            t_up0 = time.perf_counter()
+            self._upload_partial_states_to_vulkan()
             if mc_kloop:
                 self._resume_meta_cpu[0, 0] = cpu_tiles
                 self._resume_meta_cpu[0, 1] = completed_k
@@ -773,23 +948,29 @@ class PreemptiveTileHandoffExecutor:
                     int(self._resume_meta_cpu.numel() * 4),
                 )
             self.vulkan_device.sync()
+            vk_upload_ms += (time.perf_counter() - t_up0) * 1000.0
 
+        partial_vks = list(self._partial_states_vk)
         vk_call_args = [full_args[idx] if kparam.is_scalar() else self._vk_tensors[idx] for idx, kparam in enumerate(self._orig_params)]
+        t_vk0 = time.perf_counter()
         if mc_kloop:
             self.vulkan_kernel(
                 *vk_call_args,
-                self._partial_acc_vk,
+                *partial_vks,
                 self._resume_meta_vk,
                 num_resume,
                 tail_start,
                 gpu_tiles,
             )
         elif self.kloop_enabled:
-            self.vulkan_kernel(*vk_call_args, self._partial_acc_vk, cpu_tiles, gpu_tiles, completed_k)
+            self.vulkan_kernel(*vk_call_args, *partial_vks, cpu_tiles, gpu_tiles, completed_k)
         else:
             self.vulkan_kernel(*vk_call_args, cpu_tiles, gpu_tiles)
         self.vulkan_device.sync()
+        vk_kernel_ms = (time.perf_counter() - t_vk0) * 1000.0
+        self._vulkan_warmed_up = True
 
+        t_cb0 = time.perf_counter()
         for spec in self.grid_info.output_specs:
             if mc_kloop:
                 self._copyback_scattered_tiles(
@@ -809,7 +990,18 @@ class PreemptiveTileHandoffExecutor:
                     total_tiles=total_tiles,
                 )
         self.vulkan_device.sync()
-        return (time.perf_counter() - t0) * 1000.0
+        vk_copyback_ms = (time.perf_counter() - t_cb0) * 1000.0
+        return vk_upload_ms, vk_kernel_ms, vk_copyback_ms, False
+
+    def _run_vk_slice(
+        self,
+        full_args: Sequence[Any],
+        cpu_tiles: int,
+        completed_k: int,
+        mode: ExecutionMode,
+    ) -> float:
+        up_ms, kern_ms, cb_ms, _ = self._dispatch_vulkan_slice(full_args, cpu_tiles, completed_k, mode, defer_sync=False)
+        return up_ms + kern_ms + cb_ms
 
     def calibrate(
         self,
@@ -1025,14 +1217,19 @@ class PreemptiveTileHandoffExecutor:
         use_native_timer: bool = True,
         num_cpu_threads: int | None = None,
         overlap_gpu: bool = True,
+        start_device: Literal["cpu", "vulkan"] = "cpu",
+        defer_sync: bool = False,
+        trigger_reason_override: str | None = None,
     ) -> HandoffResult:
-        """Execute tiles ``[0, ...)`` on CPU until preempted or split, then finish remaining work on Vulkan."""
+        """Execute tiles ``[0, ...)`` on CPU until preempted or split, or directly on Vulkan."""
         import torch
 
         t_total0 = time.perf_counter()
         total_tiles = self.grid_info.total_tiles
         active_threads = self._resolve_active_threads(num_cpu_threads)
 
+        if start_device not in ("cpu", "vulkan"):
+            raise ValueError(f"start_device must be 'cpu' or 'vulkan', got {start_device!r}")
         if use_uma and use_prestaged:
             raise ValueError("use_uma and use_prestaged are mutually exclusive")
         if preempt_after_ms is not None and policy is not None:
@@ -1041,6 +1238,8 @@ class PreemptiveTileHandoffExecutor:
             raise ValueError("k_split requires enable_kloop_handoff=True during compile_preemptive_tile_handoff")
         if tile_split is not None and (tile_split < 0 or tile_split > total_tiles):
             raise ValueError(f"tile_split must be in [0, {total_tiles}], got {tile_split}")
+        if start_device == "vulkan" and (tile_split not in (None, 0) or k_split not in (None, 0)):
+            raise ValueError("start_device='vulkan' cannot be combined with non-zero tile_split or k_split")
         if use_prestaged and not self._prestaged:
             raise RuntimeError("use_prestaged=True requires calling executor.prestage(...) first")
 
@@ -1060,7 +1259,61 @@ class PreemptiveTileHandoffExecutor:
         else:
             full_args, outputs = self._unpack_call_args(args)
 
-        active_model: HandoffCostModel | None = None
+        total_k_steps = self.reduction_info.num_k_steps if (self.kloop_enabled and self.reduction_info is not None) else 1
+
+        if start_device == "vulkan":
+            if not self.vulkan_device.exist:
+                raise RuntimeError(f"Vulkan device {self.vulkan_device_id} is not available for start_device='vulkan'")
+            active_model = cost_model if cost_model is not None else self._cost_models.get((exec_mode, active_threads))
+            want_defer = bool(defer_sync and use_uma and not external_outputs)
+            vk_upload_ms, vk_kernel_ms, vk_copyback_ms, deferred_vulkan_sync = self._dispatch_vulkan_slice(
+                full_args,
+                cpu_tiles=0,
+                completed_k=0,
+                mode=exec_mode,
+                defer_sync=want_defer,
+            )
+            gpu_busy_now = gpu_busy or (gpu_busy_flag is not None and int(gpu_busy_flag[0].item()) != 0)
+            if (
+                not deferred_vulkan_sync
+                and policy is not None
+                and active_model is not None
+                and policy.enable_online_gpu_ema
+                and not gpu_busy_now
+            ):
+                active_model.update_gpu_observation(1.0, vk_upload_ms + vk_kernel_ms + vk_copyback_ms)
+            for idx, ext_out in external_outputs:
+                ext_out.copy_(full_args[idx])
+            total_ms = (time.perf_counter() - t_total0) * 1000.0
+            return HandoffResult(
+                outputs=outputs,
+                cpu_tiles=0,
+                gpu_tiles=total_tiles,
+                total_tiles=total_tiles,
+                preempted=False,
+                cpu_ms=0.0,
+                vk_upload_ms=vk_upload_ms,
+                vk_kernel_ms=vk_kernel_ms,
+                vk_copyback_ms=vk_copyback_ms,
+                total_ms=total_ms,
+                completed_k=0,
+                total_k_steps=total_k_steps,
+                zero_copy_uma=bool(use_uma),
+                trigger_reason=trigger_reason_override or "direct_vulkan",
+                trigger_time_ms=0.0,
+                observed_cpu_rate=0.0,
+                peak_slowdown=1.0,
+                est_cpu_rem_ms=0.0,
+                est_vk_rem_ms=0.0,
+                monitor_polls=0,
+                num_cpu_threads=active_threads,
+                partial_tiles_resumed=0,
+                overlapped_gpu=False,
+                start_device="vulkan",
+                deferred_vulkan_sync=deferred_vulkan_sync,
+            )
+
+        active_model = None
         bypass_reason: str | None = None
         if policy is not None:
             if cost_model is not None:
@@ -1087,16 +1340,17 @@ class PreemptiveTileHandoffExecutor:
         completed_tensor = torch.zeros((1,), dtype=torch.int32, device="cpu")
         next_tile_tensor = torch.zeros((1,), dtype=torch.int32, device="cpu") if self._multicore_enabled else None
         worker_state_tensor: Any = None
+        partial_cpus: list[Any] = []
         if self.kloop_enabled:
             completed_k_tensor = None if self._multicore_enabled else torch.zeros((1,), dtype=torch.int32, device="cpu")
             progress_tensor = torch.zeros((1,), dtype=torch.int64, device="cpu")
             cpu_tile_end, k_split_tile, k_split_step = self._resolve_kloop_schedule(total_tiles, tile_split, k_split)
             if use_uma:
-                assert self._partial_acc_uma is not None
-                partial_acc_cpu = self._partial_acc_uma.cpu_tensor
+                assert len(self._partial_states_uma) == len(self._state_specs())
+                partial_cpus = [pair.cpu_tensor for pair in self._partial_states_uma]
             else:
                 self._ensure_partial_acc_staging()
-                partial_acc_cpu = self._partial_acc_cpu
+                partial_cpus = list(self._partial_states_cpu)
             if self._multicore_enabled:
                 worker_state_tensor = torch.empty((self.num_cpu_threads, 2), dtype=torch.int32, device="cpu")
                 worker_state_tensor[:, 0] = -1
@@ -1187,10 +1441,11 @@ class PreemptiveTileHandoffExecutor:
 
             try:
                 if int(flag_tensor[0].item()) == 0:
+                    t_cpu0 = time.perf_counter()
                     if self.kloop_enabled and self._multicore_enabled:
                         self.cpu_kernel(
                             *full_args,
-                            partial_acc_cpu,
+                            *partial_cpus,
                             worker_state_tensor,
                             cpu_tile_end,
                             k_split_tile,
@@ -1205,7 +1460,7 @@ class PreemptiveTileHandoffExecutor:
                     elif self.kloop_enabled:
                         self.cpu_kernel(
                             *full_args,
-                            partial_acc_cpu,
+                            *partial_cpus,
                             0,
                             cpu_tile_end,
                             k_split_tile,
@@ -1228,7 +1483,9 @@ class PreemptiveTileHandoffExecutor:
                         )
                     else:
                         self.cpu_kernel(*full_args, 0, cpu_tile_end, flag_tensor, completed_tensor)
-                t_cpu_done = time.perf_counter()
+                    t_cpu_done = time.perf_counter()
+                else:
+                    t_cpu_done = t_cpu0
             finally:
                 if monitor_handle is not None:
                     telemetry = monitor_handle.stop()
@@ -1245,7 +1502,6 @@ class PreemptiveTileHandoffExecutor:
         if telemetry is not None and telemetry.overlap_error:
             raise RuntimeError(f"Overlapped GPU execution failed: {telemetry.overlap_error}")
 
-        total_k_steps = self.reduction_info.num_k_steps if (self.kloop_enabled and self.reduction_info is not None) else 1
         partial_tiles_resumed = 0
 
         if self.kloop_enabled and self._multicore_enabled:
@@ -1315,27 +1571,28 @@ class PreemptiveTileHandoffExecutor:
                     t_cb1 = time.perf_counter()
                     vk_copyback_ms = (t_cb1 - t_cb0) * 1000.0
             elif use_uma:
+                partial_vks = [pair.vk_tensor for pair in self._partial_states_uma]
                 vk_call_args = [
                     full_args[idx] if kparam.is_scalar() else self._uma_pairs[idx].vk_tensor for idx, kparam in enumerate(self._orig_params)
                 ]
                 t_vk0 = time.perf_counter()
                 if mc_kloop:
-                    assert self._partial_acc_uma is not None and self._resume_meta_uma is not None
+                    assert len(partial_vks) == len(self._state_specs()) and self._resume_meta_uma is not None
                     for row_idx, (pid, k_val, slot_id) in enumerate(interrupted):
                         self._resume_meta_uma.cpu_tensor[row_idx, 0] = pid
                         self._resume_meta_uma.cpu_tensor[row_idx, 1] = k_val
                         self._resume_meta_uma.cpu_tensor[row_idx, 2] = slot_id
                     self.vulkan_kernel(
                         *vk_call_args,
-                        self._partial_acc_uma.vk_tensor,
+                        *partial_vks,
                         self._resume_meta_uma.vk_tensor,
                         num_resume,
                         tail_start,
                         gpu_tiles,
                     )
                 elif self.kloop_enabled:
-                    assert self._partial_acc_uma is not None
-                    self.vulkan_kernel(*vk_call_args, self._partial_acc_uma.vk_tensor, cpu_tiles, gpu_tiles, completed_k)
+                    assert len(partial_vks) == len(self._state_specs())
+                    self.vulkan_kernel(*vk_call_args, *partial_vks, cpu_tiles, gpu_tiles, completed_k)
                 else:
                     self.vulkan_kernel(*vk_call_args, cpu_tiles, gpu_tiles)
                 sync_vulkan_uma(self.vulkan_device_id)
@@ -1354,7 +1611,6 @@ class PreemptiveTileHandoffExecutor:
                     self._ensure_partial_acc_staging()
 
                 if mc_kloop and num_resume > 0:
-                    assert self.reduction_info is not None
                     t_up0 = time.perf_counter()
                     for row_idx, (pid, k_val, slot_id) in enumerate(interrupted):
                         self._resume_meta_cpu[row_idx, 0] = pid
@@ -1366,24 +1622,16 @@ class PreemptiveTileHandoffExecutor:
                         int(self._resume_meta_cpu.numel() * 4),
                     )
                     if partial_tiles_resumed > 0:
-                        tvm.runtime._ffi_api.TVMTensorCopyFromBytes(
-                            self._partial_acc_vk,
-                            ctypes.c_void_p(self._partial_acc_cpu.data_ptr()),
-                            self._partial_acc_bytes(),
-                        )
+                        self._upload_partial_states_to_vulkan()
                     self.vulkan_device.sync()
                     vk_upload_ms += (time.perf_counter() - t_up0) * 1000.0
                 elif self.kloop_enabled and not mc_kloop and completed_k > 0:
-                    assert self.reduction_info is not None
                     t_up0 = time.perf_counter()
-                    tvm.runtime._ffi_api.TVMTensorCopyFromBytes(
-                        self._partial_acc_vk,
-                        ctypes.c_void_p(self._partial_acc_cpu.data_ptr()),
-                        self._partial_acc_bytes(),
-                    )
+                    self._upload_partial_states_to_vulkan()
                     self.vulkan_device.sync()
                     vk_upload_ms += (time.perf_counter() - t_up0) * 1000.0
 
+                partial_vks = list(self._partial_states_vk)
                 vk_call_args = [
                     full_args[idx] if kparam.is_scalar() else self._vk_tensors[idx] for idx, kparam in enumerate(self._orig_params)
                 ]
@@ -1392,14 +1640,14 @@ class PreemptiveTileHandoffExecutor:
                 if mc_kloop:
                     self.vulkan_kernel(
                         *vk_call_args,
-                        self._partial_acc_vk,
+                        *partial_vks,
                         self._resume_meta_vk,
                         num_resume,
                         tail_start,
                         gpu_tiles,
                     )
                 elif self.kloop_enabled:
-                    self.vulkan_kernel(*vk_call_args, self._partial_acc_vk, cpu_tiles, gpu_tiles, completed_k)
+                    self.vulkan_kernel(*vk_call_args, *partial_vks, cpu_tiles, gpu_tiles, completed_k)
                 else:
                     self.vulkan_kernel(*vk_call_args, cpu_tiles, gpu_tiles)
                 self.vulkan_device.sync()
@@ -1439,7 +1687,9 @@ class PreemptiveTileHandoffExecutor:
         for idx, ext_out in external_outputs:
             ext_out.copy_(full_args[idx])
 
-        if bypass_reason is not None:
+        if trigger_reason_override is not None:
+            trigger_reason = trigger_reason_override
+        elif bypass_reason is not None:
             trigger_reason = bypass_reason
         elif telemetry is not None:
             trigger_reason = telemetry.trigger_reason
@@ -1475,6 +1725,8 @@ class PreemptiveTileHandoffExecutor:
             num_cpu_threads=active_threads,
             partial_tiles_resumed=partial_tiles_resumed,
             overlapped_gpu=used_overlap,
+            start_device="cpu",
+            deferred_vulkan_sync=False,
         )
 
 

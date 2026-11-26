@@ -6,6 +6,7 @@ from .analysis import (
     KernelGridInfo,
     OutputTileSpec,
     ReductionLoopInfo,
+    StateBufferSpec,
     TargetLike,
     inspect_kernel_grid,
     inspect_reduction_loop,
@@ -14,6 +15,15 @@ from .executor import (
     HandoffResult,
     PreemptiveTileHandoffExecutor,
     compile_preemptive_tile_handoff,
+)
+from .pipeline import (
+    DevicePreference,
+    HandoffPipeline,
+    HandoffRuntime,
+    PipelineOpRecord,
+    PipelineOpSpec,
+    PipelineResult,
+    RuntimeSnapshot,
 )
 from .scheduler import (
     AdaptiveHandoffPolicy,
@@ -35,13 +45,21 @@ from .transforms import (
 
 __all__ = [
     "AdaptiveHandoffPolicy",
+    "DevicePreference",
     "HandoffCostModel",
+    "HandoffPipeline",
     "HandoffResult",
+    "HandoffRuntime",
     "KernelGridInfo",
     "MonitorTelemetry",
     "OutputTileSpec",
+    "PipelineOpRecord",
+    "PipelineOpSpec",
+    "PipelineResult",
     "PreemptiveTileHandoffExecutor",
     "ReductionLoopInfo",
+    "RuntimeSnapshot",
+    "StateBufferSpec",
     "TargetLike",
     "compile_preemptive_tile_handoff",
     "get_cpu_hardware_info",

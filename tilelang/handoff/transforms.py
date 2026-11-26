@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from tilelang.language.copy_op import copy as _tl_copy
 from tvm import ir, tirx
 
-from .analysis import _GridAxis, _ParsedKernelAST, _is_const_zero, _parse_reduction_ast, _unwrap_kernel_ast
+from .analysis import _GridAxis, _ParsedKernelAST, _ParsedReductionAST, _is_const_zero, _parse_reduction_ast, _unwrap_kernel_ast
 
 
 def _cast_if_needed(dtype: str, expr: tirx.PrimExpr) -> tirx.PrimExpr:
@@ -16,6 +16,26 @@ def _cast_if_needed(dtype: str, expr: tirx.PrimExpr) -> tirx.PrimExpr:
 
 def _sub_stmt_list(stmts: Sequence[tirx.Stmt], vmap: dict[tirx.Var, tirx.PrimExpr]) -> list[tirx.Stmt]:
     return [tirx.stmt_functor.substitute(s, vmap) for s in stmts]
+
+
+def _seq_or_single(stmts: Sequence[tirx.Stmt]) -> tirx.Stmt:
+    stmt_list = list(stmts)
+    return stmt_list[0] if len(stmt_list) == 1 else tirx.SeqStmt(stmt_list)
+
+
+def _make_partial_state_buffers(
+    red: _ParsedReductionAST,
+    num_slots: int | None = None,
+) -> tuple[list[tirx.Var], list[tirx.Buffer]]:
+    """Allocate handle parameters and global buffers for all loop-carried states."""
+    handles: list[tirx.Var] = []
+    bufs: list[tirx.Buffer] = []
+    for idx, spec in enumerate(red.info.state_buffers):
+        base = "partial_acc" if idx == 0 else f"partial_state_{idx}"
+        shape = spec.shape if num_slots is None else (num_slots, *spec.shape)
+        handles.append(tirx.Var(f"{base}_handle", "handle"))
+        bufs.append(tirx.decl_buffer(shape, spec.dtype, name=base))
+    return handles, bufs
 
 
 def _address_of_elem0(buf: tirx.Buffer) -> tirx.PrimExpr:
@@ -341,7 +361,7 @@ def make_cpu_kloop_preemptible_prim_func(
         total_tiles *= ax.extent
     num_k = red.info.num_k_steps
 
-    partial_acc_handle = tirx.Var("partial_acc_handle", "handle")
+    partial_handles, partial_bufs = _make_partial_state_buffers(red, num_slots=None)
     tile_start = tirx.Var("tile_start", "int32")
     tile_end = tirx.Var("tile_end", "int32")
     k_split_tile = tirx.Var("k_split_tile", "int32")
@@ -351,7 +371,6 @@ def make_cpu_kloop_preemptible_prim_func(
     completed_k_handle = tirx.Var("completed_k_handle", "handle")
     progress_steps_handle = tirx.Var("progress_steps_handle", "handle")
 
-    partial_acc_buf = tirx.decl_buffer(red.info.acc_shape, red.info.acc_dtype, name="partial_acc")
     preempt_flag_buf = tirx.decl_buffer((1,), "int32", name="preempt_flag")
     completed_tile_buf = tirx.decl_buffer((1,), "int32", name="completed_tile")
     completed_k_buf = tirx.decl_buffer((1,), "int32", name="completed_k")
@@ -417,7 +436,7 @@ def make_cpu_kloop_preemptible_prim_func(
     k_while = tirx.While(k_while_cond, k_while_body)
 
     done_k_var = tirx.Var("done_k", "int32")
-    save_partial_stmt = tirx.Evaluate(_tl_copy(red.acc_buf, partial_acc_buf))
+    save_partial_stmt = _seq_or_single([tirx.Evaluate(_tl_copy(sbuf, pbuf)) for sbuf, pbuf in zip(red.state_bufs, partial_bufs)])
     finish_tile_branch = tirx.SeqStmt(
         [
             *_sub_stmt_list(red.epilogue_stmts, grid_vmap),
@@ -450,9 +469,8 @@ def make_cpu_kloop_preemptible_prim_func(
     active_tile_stmt = tirx.SeqStmt(
         [
             *coord_binds,
-            *_sub_stmt_list(red.pre_clear_stmts, grid_vmap),
-            tirx.stmt_functor.substitute(red.clear_stmt, grid_vmap),
-            *_sub_stmt_list(red.mid_stmts, grid_vmap),
+            *_sub_stmt_list(red.pre_loop_setup_stmts, grid_vmap),
+            *_sub_stmt_list(red.state_init_stmts, grid_vmap),
             tirx.BufferStore(cur_k_buf, zero, [zero]),
             tirx.Bind(max_k_var, tirx.Select(pid_var == k_split_tile, k_split_step, kt_imm)),
             k_while,
@@ -488,7 +506,7 @@ def make_cpu_kloop_preemptible_prim_func(
     vol_stmt = tirx.AttrStmt(preempt_flag_buf.data, "volatile_scope", one, vol_stmt)
 
     new_params = list(func.params) + [
-        partial_acc_handle,
+        *partial_handles,
         tile_start,
         tile_end,
         k_split_tile,
@@ -499,7 +517,8 @@ def make_cpu_kloop_preemptible_prim_func(
         progress_steps_handle,
     ]
     new_buffer_map = dict(func.buffer_map)
-    new_buffer_map[partial_acc_handle] = partial_acc_buf
+    for ph, pb in zip(partial_handles, partial_bufs):
+        new_buffer_map[ph] = pb
     new_buffer_map[preempt_flag_handle] = preempt_flag_buf
     new_buffer_map[completed_tile_handle] = completed_tile_buf
     new_buffer_map[completed_k_handle] = completed_k_buf
@@ -522,26 +541,24 @@ def make_cpu_kloop_preemptible_prim_func(
 def make_vulkan_kloop_offset_prim_func(func: tirx.PrimFunc) -> tirx.PrimFunc:
     """Transform a reduction PrimFunc into a Vulkan PrimFunc resumable from ``(tile_offset, k_start)``.
 
-    Appends ``(partial_acc, tile_offset, remaining_tiles, k_start)``. For ``blockIdx.x == 0``
-    when ``k_start > 0``, loads the partial accumulator fragment from ``partial_acc`` and resumes
-    the reduction from step ``k_start`` instead of clearing to zero.
+    Appends ``(*partial_states, tile_offset, remaining_tiles, k_start)``. For ``blockIdx.x == 0``
+    when ``k_start > 0``, loads all loop-carried partial states and resumes the reduction from
+    step ``k_start`` instead of re-initializing from scratch.
     """
     parsed = _unwrap_kernel_ast(func)
     red = _parse_reduction_ast(parsed)
     if red is None:
-        raise ValueError("PrimFunc does not have an identifiable T.clear -> serial K-loop -> epilogue structure")
+        raise ValueError("PrimFunc does not have an identifiable pre-loop init -> serial K-loop -> epilogue structure")
 
     total_tiles = 1
     for ax in parsed.axes:
         total_tiles *= ax.extent
     num_k = red.info.num_k_steps
 
-    partial_acc_handle = tirx.Var("partial_acc_handle", "handle")
+    partial_handles, partial_bufs = _make_partial_state_buffers(red, num_slots=None)
     tile_offset = tirx.Var("tile_offset", "int32")
     remaining_tiles = tirx.Var("remaining_tiles", "int32")
     k_start = tirx.Var("k_start", "int32")
-
-    partial_acc_buf = tirx.decl_buffer(red.info.acc_shape, red.info.acc_dtype, name="partial_acc")
 
     block_pid = tirx.Var("vk_block_pid", "int32")
     pid_var = tirx.Var("pid", "int32")
@@ -550,11 +567,12 @@ def make_vulkan_kloop_offset_prim_func(func: tirx.PrimFunc) -> tirx.PrimFunc:
     gt_imm = tirx.IntImm("int32", total_tiles)
 
     coord_binds, grid_vmap = _make_grid_coord_binds(parsed.axes, pid_var)
-    load_partial_stmt = tirx.Evaluate(_tl_copy(partial_acc_buf, red.acc_buf))
+    load_partial_stmt = _seq_or_single([tirx.Evaluate(_tl_copy(pbuf, sbuf)) for sbuf, pbuf in zip(red.state_bufs, partial_bufs)])
+    init_states_stmt = _seq_or_single(_sub_stmt_list(red.state_init_stmts, grid_vmap))
     init_acc_stmt = tirx.IfThenElse(
         tirx.And(block_pid == zero, k_start > zero),
         load_partial_stmt,
-        tirx.stmt_functor.substitute(red.clear_stmt, grid_vmap),
+        init_states_stmt,
     )
 
     k0_var = tirx.Var("k0_start", "int32")
@@ -573,9 +591,8 @@ def make_vulkan_kloop_offset_prim_func(func: tirx.PrimFunc) -> tirx.PrimFunc:
     active_tile_stmt = tirx.SeqStmt(
         [
             *coord_binds,
-            *_sub_stmt_list(red.pre_clear_stmts, grid_vmap),
+            *_sub_stmt_list(red.pre_loop_setup_stmts, grid_vmap),
             init_acc_stmt,
-            *_sub_stmt_list(red.mid_stmts, grid_vmap),
             tirx.Bind(k0_var, tirx.Select(block_pid == zero, k_start, zero)),
             k_for,
             *_sub_stmt_list(red.epilogue_stmts, grid_vmap),
@@ -588,9 +605,10 @@ def make_vulkan_kloop_offset_prim_func(func: tirx.PrimFunc) -> tirx.PrimFunc:
     )
     tile_body = tirx.SeqStmt([tirx.Bind(pid_var, block_pid + tile_offset), guarded_tile])
 
-    new_params = list(func.params) + [partial_acc_handle, tile_offset, remaining_tiles, k_start]
+    new_params = list(func.params) + [*partial_handles, tile_offset, remaining_tiles, k_start]
     new_buffer_map = dict(func.buffer_map)
-    new_buffer_map[partial_acc_handle] = partial_acc_buf
+    for ph, pb in zip(partial_handles, partial_bufs):
+        new_buffer_map[ph] = pb
 
     return _rebuild_prim_func(
         orig_func=func,
@@ -726,7 +744,7 @@ def make_cpu_kloop_multicore_preemptible_prim_func(
         total_tiles *= ax.extent
     num_k = red.info.num_k_steps
 
-    partial_acc_handle = tirx.Var("partial_acc_handle", "handle")
+    partial_handles, partial_bufs = _make_partial_state_buffers(red, num_slots=num_slots)
     worker_state_handle = tirx.Var("worker_state_handle", "handle")
     tile_end = tirx.Var("tile_end", "int32")
     k_split_tile = tirx.Var("k_split_tile", "int32")
@@ -738,7 +756,6 @@ def make_cpu_kloop_multicore_preemptible_prim_func(
     num_cpu_threads = tirx.Var("num_cpu_threads", "int32")
     parallel_for_ptr = tirx.Var("parallel_for_ptr", "int64")
 
-    partial_acc_buf = tirx.decl_buffer((num_slots, *red.info.acc_shape), red.info.acc_dtype, name="partial_acc")
     worker_state_buf = tirx.decl_buffer((num_slots, 2), "int32", name="worker_state")
     next_tile_buf = tirx.decl_buffer((1,), "int32", name="next_tile")
     preempt_flag_buf = tirx.decl_buffer((1,), "int32", name="preempt_flag")
@@ -817,10 +834,14 @@ def make_cpu_kloop_multicore_preemptible_prim_func(
 
     done_k_var = tirx.Var("done_k", "int32")
     unreported_var = tirx.Var("unreported_k", "int32")
-    save_partial_target = tirx.BufferLoad(partial_acc_buf, [worker_id] + [zero] * len(red.info.acc_shape))
-    save_partial_stmt = tirx.Evaluate(_tl_copy(red.acc_buf, save_partial_target))
+    save_partial_stmt = _seq_or_single(
+        [
+            tirx.Evaluate(_tl_copy(sbuf, tirx.BufferLoad(pbuf, [worker_id] + [zero] * len(spec.shape))))
+            for sbuf, pbuf, spec in zip(red.state_bufs, partial_bufs, red.info.state_buffers)
+        ]
+    )
     epilogue_sub = _sub_stmt_list(red.epilogue_stmts, grid_vmap)
-    finish_tile_branch = epilogue_sub[0] if len(epilogue_sub) == 1 else tirx.SeqStmt(epilogue_sub)
+    finish_tile_branch = _seq_or_single(epilogue_sub)
     preempt_tile_branch = tirx.SeqStmt(
         [
             tirx.IfThenElse(done_k_var > zero, save_partial_stmt, None),
@@ -845,9 +866,8 @@ def make_cpu_kloop_multicore_preemptible_prim_func(
     active_tile_stmt = tirx.SeqStmt(
         [
             *coord_binds,
-            *_sub_stmt_list(red.pre_clear_stmts, grid_vmap),
-            tirx.stmt_functor.substitute(red.clear_stmt, grid_vmap),
-            *_sub_stmt_list(red.mid_stmts, grid_vmap),
+            *_sub_stmt_list(red.pre_loop_setup_stmts, grid_vmap),
+            *_sub_stmt_list(red.state_init_stmts, grid_vmap),
             tirx.BufferStore(cur_k_buf, zero, [zero]),
             tirx.BufferStore(reported_k_buf, zero, [zero]),
             tirx.Bind(max_k_var, tirx.Select(tirx.Or(pid_var == k_split_tile, k_split_tile == neg_two), k_split_step, kt_imm)),
@@ -885,7 +905,7 @@ def make_cpu_kloop_multicore_preemptible_prim_func(
     )
 
     new_params = list(func.params) + [
-        partial_acc_handle,
+        *partial_handles,
         worker_state_handle,
         tile_end,
         k_split_tile,
@@ -898,7 +918,8 @@ def make_cpu_kloop_multicore_preemptible_prim_func(
         parallel_for_ptr,
     ]
     new_buffer_map = dict(func.buffer_map)
-    new_buffer_map[partial_acc_handle] = partial_acc_buf
+    for ph, pb in zip(partial_handles, partial_bufs):
+        new_buffer_map[ph] = pb
     new_buffer_map[worker_state_handle] = worker_state_buf
     new_buffer_map[next_tile_handle] = next_tile_buf
     new_buffer_map[preempt_flag_handle] = preempt_flag_buf
@@ -922,9 +943,9 @@ def make_cpu_kloop_multicore_preemptible_prim_func(
 def make_vulkan_kloop_multicore_prim_func(func: tirx.PrimFunc, *, num_slots: int) -> tirx.PrimFunc:
     """Transform a reduction PrimFunc into a Vulkan PrimFunc resuming ``M`` partial tiles and a tail.
 
-    Appends ``(partial_acc, resume_meta, num_resume, tail_offset, remaining_tiles)``. Workgroups
-    with ``blockIdx.x < num_resume`` load ``(pid, k_start, slot_id) = resume_meta[blockIdx.x]``
-    and resume from ``partial_acc[slot_id]``; remaining workgroups compute fresh tail tiles starting
+    Appends ``(*partial_states, resume_meta, num_resume, tail_offset, remaining_tiles)``.
+    Workgroups with ``blockIdx.x < num_resume`` load ``(pid, k_start, slot_id) = resume_meta[blockIdx.x]``
+    and resume from ``partial_state[slot_id]``; remaining workgroups compute fresh tail tiles starting
     at ``tail_offset + (blockIdx.x - num_resume)``.
     """
     if num_slots < 1:
@@ -933,20 +954,19 @@ def make_vulkan_kloop_multicore_prim_func(func: tirx.PrimFunc, *, num_slots: int
     parsed = _unwrap_kernel_ast(func)
     red = _parse_reduction_ast(parsed)
     if red is None:
-        raise ValueError("PrimFunc does not have an identifiable T.clear -> serial K-loop -> epilogue structure")
+        raise ValueError("PrimFunc does not have an identifiable pre-loop init -> serial K-loop -> epilogue structure")
 
     total_tiles = 1
     for ax in parsed.axes:
         total_tiles *= ax.extent
     num_k = red.info.num_k_steps
 
-    partial_acc_handle = tirx.Var("partial_acc_handle", "handle")
+    partial_handles, partial_bufs = _make_partial_state_buffers(red, num_slots=num_slots)
     resume_meta_handle = tirx.Var("resume_meta_handle", "handle")
     num_resume = tirx.Var("num_resume", "int32")
     tail_offset = tirx.Var("tail_offset", "int32")
     remaining_tiles = tirx.Var("remaining_tiles", "int32")
 
-    partial_acc_buf = tirx.decl_buffer((num_slots, *red.info.acc_shape), red.info.acc_dtype, name="partial_acc")
     resume_meta_buf = tirx.decl_buffer((num_slots, 3), "int32", name="resume_meta")
 
     block_pid = tirx.Var("vk_block_pid", "int32")
@@ -962,12 +982,17 @@ def make_vulkan_kloop_multicore_prim_func(func: tirx.PrimFunc, *, num_slots: int
     gt_imm = tirx.IntImm("int32", total_tiles)
 
     coord_binds, grid_vmap = _make_grid_coord_binds(parsed.axes, pid_var)
-    load_partial_src = tirx.BufferLoad(partial_acc_buf, [slot_var] + [zero] * len(red.info.acc_shape))
-    load_partial_stmt = tirx.Evaluate(_tl_copy(load_partial_src, red.acc_buf))
+    load_partial_stmt = _seq_or_single(
+        [
+            tirx.Evaluate(_tl_copy(tirx.BufferLoad(pbuf, [slot_var] + [zero] * len(spec.shape)), sbuf))
+            for sbuf, pbuf, spec in zip(red.state_bufs, partial_bufs, red.info.state_buffers)
+        ]
+    )
+    init_states_stmt = _seq_or_single(_sub_stmt_list(red.state_init_stmts, grid_vmap))
     init_acc_stmt = tirx.IfThenElse(
         k0_var > zero,
         load_partial_stmt,
-        tirx.stmt_functor.substitute(red.clear_stmt, grid_vmap),
+        init_states_stmt,
     )
 
     ko_rel_var = tirx.Var("ko_rel", "int32")
@@ -985,9 +1010,8 @@ def make_vulkan_kloop_multicore_prim_func(func: tirx.PrimFunc, *, num_slots: int
     active_tile_stmt = tirx.SeqStmt(
         [
             *coord_binds,
-            *_sub_stmt_list(red.pre_clear_stmts, grid_vmap),
+            *_sub_stmt_list(red.pre_loop_setup_stmts, grid_vmap),
             init_acc_stmt,
-            *_sub_stmt_list(red.mid_stmts, grid_vmap),
             k_for,
             *_sub_stmt_list(red.epilogue_stmts, grid_vmap),
         ]
@@ -1028,9 +1052,10 @@ def make_vulkan_kloop_multicore_prim_func(func: tirx.PrimFunc, *, num_slots: int
         ]
     )
 
-    new_params = list(func.params) + [partial_acc_handle, resume_meta_handle, num_resume, tail_offset, remaining_tiles]
+    new_params = list(func.params) + [*partial_handles, resume_meta_handle, num_resume, tail_offset, remaining_tiles]
     new_buffer_map = dict(func.buffer_map)
-    new_buffer_map[partial_acc_handle] = partial_acc_buf
+    for ph, pb in zip(partial_handles, partial_bufs):
+        new_buffer_map[ph] = pb
     new_buffer_map[resume_meta_handle] = resume_meta_buf
 
     return _rebuild_prim_func(

@@ -20,6 +20,8 @@
 
 #include <cmath>
 #include <sstream>
+#include <unordered_map>
+#include <utility>
 
 namespace tvm {
 namespace codegen {
@@ -411,6 +413,37 @@ void CodeGenTileLangC::VisitExpr_(const CallNode *op,
     this->PrintIndent();
     this->stream << "return -1;\n";
   } else {
+    if (const auto *ptr_op = op->op.as<OpNode>()) {
+      static const std::unordered_map<std::string, std::pair<const char *, int>>
+          kMathMap = {
+              {"tirx.exp", {"tl::exp", 1}},
+              {"tirx.exp2", {"tl::exp2", 1}},
+              {"tirx.log", {"tl::log", 1}},
+              {"tirx.log2", {"tl::log2", 1}},
+              {"tirx.log10", {"tl::log10", 1}},
+              {"tirx.sqrt", {"tl::sqrt", 1}},
+              {"tirx.tanh", {"tl::tanh", 1}},
+              {"tirx.fabs", {"tl::fabs", 1}},
+              {"tirx.erf", {"tl::erf", 1}},
+              {"tirx.sin", {"tl::sin", 1}},
+              {"tirx.cos", {"tl::cos", 1}},
+              {"tirx.floor", {"tl::floor", 1}},
+              {"tirx.ceil", {"tl::ceil", 1}},
+              {"tirx.round", {"tl::round", 1}},
+              {"tirx.trunc", {"tl::trunc", 1}},
+              {"tirx.pow", {"tl::pow", 2}},
+          };
+      auto it = kMathMap.find(ptr_op->name);
+      if (it != kMathMap.end() &&
+          static_cast<int>(op->args.size()) == it->second.second) {
+        os << it->second.first << "(" << PrintExpr(op->args[0]);
+        if (it->second.second == 2) {
+          os << ", " << PrintExpr(op->args[1]);
+        }
+        os << ")";
+        return;
+      }
+    }
     CodeGenC::VisitExpr_(op, os);
   }
 }
@@ -476,12 +509,12 @@ void CodeGenTileLangC::VisitStmt_(const AttrStmtNode *op) { // NOLINT(*)
 
 void CodeGenTileLangC::VisitExpr_(const MinNode *op,
                                   std::ostream &os) { // NOLINT(*)
-  PrintTernaryCondExpr(op, "<", os);
+  PrintTernaryCondExpr(op, "<", "tl::min", os);
 }
 
 void CodeGenTileLangC::VisitExpr_(const MaxNode *op,
                                   std::ostream &os) { // NOLINT(*)
-  PrintTernaryCondExpr(op, ">", os);
+  PrintTernaryCondExpr(op, ">", "tl::max", os);
 }
 
 void CodeGenTileLangC::VisitExpr_(const FloatImmNode *op,
@@ -517,6 +550,7 @@ void CodeGenTileLangC::VisitExpr_(const FloatImmNode *op,
 template <typename T>
 inline void
 CodeGenTileLangC::PrintTernaryCondExpr(const T *op, const char *compare,
+                                       const char *vec_fn,
                                        std::ostream &os) { // NOLINT(*)
   std::ostringstream temp_a;
   VisitExpr(op->a, temp_a);
@@ -525,6 +559,10 @@ CodeGenTileLangC::PrintTernaryCondExpr(const T *op, const char *compare,
   VisitExpr(op->b, temp_b);
   std::string b_id = SSAGetID(temp_b.str(), op->b.dtype());
 
+  if (op->dtype.lanes() > 1) {
+    os << vec_fn << "(" << a_id << ", " << b_id << ")";
+    return;
+  }
   os << "((" << a_id << ") " << compare << " (" << b_id << ") "
      << "? (" << a_id << ") : (" << b_id << "))";
 }

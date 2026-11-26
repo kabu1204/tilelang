@@ -100,6 +100,7 @@ private:
    */
   template <typename T>
   inline void PrintTernaryCondExpr(const T *op, const char *compare,
+                                   const char *vec_fn,
                                    std::ostream &os); // NOLINT(*)
 };
 
