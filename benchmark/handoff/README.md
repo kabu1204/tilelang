@@ -10,6 +10,7 @@ Reproducible benchmark suite tracking the progression of single-source CPU -> Vu
 6. `bench_step6_low_latency_handoff.py`: Sub-0.05ms high-precision timer accuracy, zero-work Vulkan PSO warmup vs cold spike, and GIL-free atomic-stop-bit overlapped GPU continuation.
 7. `bench_step7_pipeline_and_flashattn.py`: Multi-state FlashAttention K-loop continuation (`(acc_o, scores_max, logsum)`) and 17-op Transformer Block persistent UMA `HandoffPipeline` with cross-op sticky hysteresis and batched Vulkan submission.
 8. `bench_step8_llm_decode_and_resident_monitor.py`: Resident C++ monitor pool overhead/precision, `head_dim=64/128` GQA FlashAttention (`fp32`/`fp16`), long-context LLM Decode (`Sq=1, 8`, `Skv=4096, 16384`) + GEMV/Skinny GEMM, and 4-layer Transformer Decode & Prefill pipelines under real OS CPU background load (P50/P95/P99).
+9. `bench_step9_w4a16_llm_and_cpp_pipeline.py`: W4A16/W8A16 quantized GEMM/GEMV + mid-K-loop handoff, native C++ `HandoffPipeline` vs Python runner (`16`/`72`/`432` ops), 2-layer Qwen2.5-0.5B accuracy verification, full 24-layer Prefill TTFT & Decode TPOT/P95/P99 under real OS CPU load, and optional real `--gguf` inference via `gguf_loader.py`.
 
 ## Usage
 
@@ -23,6 +24,7 @@ python benchmark/handoff/bench_step5_multicore_handoff.py
 python benchmark/handoff/bench_step6_low_latency_handoff.py
 python benchmark/handoff/bench_step7_pipeline_and_flashattn.py
 python benchmark/handoff/bench_step8_llm_decode_and_resident_monitor.py
+python benchmark/handoff/bench_step9_w4a16_llm_and_cpp_pipeline.py
 ```
 
 Set `TILELANG_DISABLE_CACHE=1` when benchmarking fresh IR/compiler changes.

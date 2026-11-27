@@ -48,6 +48,9 @@ def _to_dtype_str(dtype: Any) -> str:
             torch.float32: "float32",
             torch.float64: "float64",
         }
+        for _name in ("uint16", "uint32", "uint64"):
+            if hasattr(torch, _name):
+                _TORCH_TO_STR[getattr(torch, _name)] = _name
     return _TORCH_TO_STR.get(dtype, str(dtype).removeprefix("torch."))
 
 

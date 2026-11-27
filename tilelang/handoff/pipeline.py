@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
-import math
-import time
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
+import math
+import struct
+import time
 from typing import Any, Literal
+
+from tilelang import tvm
 
 from .executor import HandoffResult, PreemptiveTileHandoffExecutor
 from .scheduler import (
@@ -19,6 +23,90 @@ from .scheduler import (
 from .uma import UMABufferPair, alloc_uma_tensor_pair, sync_vulkan_uma
 
 DevicePreference = Literal["cpu", "gpu_sticky", "cpu_probe"]
+
+_NATIVE_PIPELINE_FNS_RESOLVED = False
+_CREATE_PIPELINE_FN: Any = None
+_UPDATE_PIPELINE_COST_FN: Any = None
+_RUN_PIPELINE_FN: Any = None
+_DESTROY_PIPELINE_FN: Any = None
+
+_NATIVE_SUPPORTED_OVERRIDE_KEYS = frozenset(
+    {
+        "tile_split",
+        "k_split",
+        "preempt_after_ms",
+        "start_device",
+        "trigger_reason_override",
+        "defer_vulkan_sync",
+        "overlap_gpu",
+        "policy",
+        "scalars",
+    }
+)
+
+
+def _resolve_native_pipeline_fns() -> tuple[Any, Any, Any, Any]:
+    global _NATIVE_PIPELINE_FNS_RESOLVED
+    global _CREATE_PIPELINE_FN
+    global _UPDATE_PIPELINE_COST_FN
+    global _RUN_PIPELINE_FN
+    global _DESTROY_PIPELINE_FN
+    if not _NATIVE_PIPELINE_FNS_RESOLVED:
+        _CREATE_PIPELINE_FN = tvm.ffi.get_global_func("tl.handoff.create_pipeline", allow_missing=True)
+        _UPDATE_PIPELINE_COST_FN = tvm.ffi.get_global_func("tl.handoff.update_pipeline_op_cost", allow_missing=True)
+        _RUN_PIPELINE_FN = tvm.ffi.get_global_func("tl.handoff.run_pipeline", allow_missing=True)
+        _DESTROY_PIPELINE_FN = tvm.ffi.get_global_func("tl.handoff.destroy_pipeline", allow_missing=True)
+        _NATIVE_PIPELINE_FNS_RESOLVED = True
+    return _CREATE_PIPELINE_FN, _UPDATE_PIPELINE_COST_FN, _RUN_PIPELINE_FN, _DESTROY_PIPELINE_FN
+
+
+def has_native_handoff_pipeline() -> bool:
+    """Return whether the native C++ pipeline runner FFI entry points are registered."""
+    create_fn, update_fn, run_fn, destroy_fn = _resolve_native_pipeline_fns()
+    return all(fn is not None for fn in (create_fn, update_fn, run_fn, destroy_fn))
+
+
+def _u64_to_i64(val: int) -> int:
+    u = int(val) & 0xFFFFFFFFFFFFFFFF
+    return u - (1 << 64) if u >= (1 << 63) else u
+
+
+def _encode_scalar_i64(dtype: str, val: Any) -> int:
+    if dtype in ("float32", "float16"):
+        return int(struct.unpack("<I", struct.pack("<f", float(val)))[0])
+    if dtype == "float64":
+        return int(struct.unpack("<q", struct.pack("<d", float(val)))[0])
+    if dtype == "bool":
+        return 1 if bool(val) else 0
+    return _u64_to_i64(int(val))
+
+
+def _normalize_vk_scalar(dtype: str, val: Any) -> Any:
+    if dtype in ("float16", "float32", "float64"):
+        return float(val)
+    if dtype == "bool":
+        return bool(val)
+    return int(val)
+
+
+def _policy_to_dict(policy: AdaptiveHandoffPolicy) -> dict[str, Any]:
+    return {
+        "mode": policy.mode,
+        "sla_ms": policy.sla_ms,
+        "deadline_ms": policy.deadline_ms,
+        "poll_interval_ms": float(policy.poll_interval_ms),
+        "warmup_observe_ms": float(policy.warmup_observe_ms),
+        "window_ms": float(policy.window_ms),
+        "slowdown_threshold": float(policy.slowdown_threshold),
+        "consecutive_slow_polls": int(policy.consecutive_slow_polls),
+        "stall_threshold_ms": float(policy.stall_threshold_ms),
+        "min_savings_ms": float(policy.min_savings_ms),
+        "min_remaining_fraction": float(policy.min_remaining_fraction),
+        "min_cpu_ms_for_handoff": float(policy.min_cpu_ms_for_handoff),
+        "gpu_busy_penalty_ms": float(policy.gpu_busy_penalty_ms),
+        "enable_online_gpu_ema": bool(policy.enable_online_gpu_ema),
+        "use_native_monitor": bool(policy.use_native_monitor),
+    }
 
 
 @dataclass(frozen=True)
@@ -488,10 +576,14 @@ class HandoffPipeline:
         *,
         use_uma: bool = True,
         vulkan_device_id: int = 0,
+        use_native_runner: bool | Literal["auto"] = "auto",
     ) -> None:
+        if use_native_runner not in ("auto", True, False):
+            raise ValueError(f"use_native_runner must be 'auto', True, or False, got {use_native_runner!r}")
         self.runtime = runtime if runtime is not None else HandoffRuntime(vulkan_device_id=vulkan_device_id)
         self.use_uma = bool(use_uma)
         self.vulkan_device_id = int(vulkan_device_id)
+        self.use_native_runner: bool | Literal["auto"] = use_native_runner
 
         self._ops: list[PipelineOpSpec] = []
         self._op_names: set[str] = set()
@@ -505,8 +597,28 @@ class HandoffPipeline:
         self._cpu_slots: dict[str, Any] = {}
         self._prepared_uma_args: list[list[Any]] = []
         self._prepared_staging_args: list[list[Any]] = []
+        self._prepared_op_bindings: list[dict[int, Any]] = []
         self._uma_prepared: bool = False
         self._staging_prepared: bool = False
+        self._native_pipeline_id: int | None = None
+        self._native_cost_cache: list[tuple[float, float, float, float, int] | None] = []
+
+    def _destroy_native_pipeline(self) -> None:
+        if self._native_pipeline_id is not None:
+            pid = self._native_pipeline_id
+            self._native_pipeline_id = None
+            self._native_cost_cache = []
+            _, _, _, destroy_fn = _resolve_native_pipeline_fns()
+            if destroy_fn is not None:
+                destroy_fn(pid)
+
+    def close(self) -> None:
+        """Release any native C++ pipeline handle associated with this pipeline."""
+        self._destroy_native_pipeline()
+
+    def __del__(self) -> None:
+        with suppress(Exception):
+            self.close()
 
     def _resolve_root(self, name: str) -> str:
         cur = name
@@ -596,8 +708,10 @@ class HandoffPipeline:
             )
         )
         self._op_names.add(name)
+        self._destroy_native_pipeline()
         self._prepared_uma_args = []
         self._prepared_staging_args = []
+        self._prepared_op_bindings = []
         self._uma_prepared = False
         self._staging_prepared = False
         return self
@@ -620,8 +734,10 @@ class HandoffPipeline:
             )
         self._register_tensor_meta(alias_name, new_shape, root_dtype)
         self._aliases[alias_name] = (root_name, new_shape)
+        self._destroy_native_pipeline()
         self._prepared_uma_args = []
         self._prepared_staging_args = []
+        self._prepared_op_bindings = []
         self._uma_prepared = False
         self._staging_prepared = False
         return self
@@ -705,10 +821,13 @@ class HandoffPipeline:
                     raise KeyError(f"Unknown pipeline tensor {name!r}")
                 self._copy_if_needed(self._uma_slots[name].cpu_tensor, src)
 
+        self._destroy_native_pipeline()
         prepared_args: list[list[Any]] = []
+        prepared_bindings: list[dict[int, Any]] = []
         for op in self._ops:
             bindings = self._op_param_slots(op, self._uma_slots)
             op.executor.bind_uma(bindings, warmup_vulkan=warmup_vulkan)
+            prepared_bindings.append(bindings)
             prepared_args.append(
                 [bindings.get(ps.idx, ps.default_scalar) if ps.is_scalar else bindings[ps.idx] for ps in op.executor._param_specs]
             )
@@ -717,6 +836,7 @@ class HandoffPipeline:
             warmup_native_handoff_monitor()
 
         self._prepared_uma_args = prepared_args
+        self._prepared_op_bindings = prepared_bindings
         self._uma_prepared = True
         return dict(self._uma_slots)
 
@@ -836,6 +956,355 @@ class HandoffPipeline:
             return False
         return not self.runtime._cooldown_ready_for_probe(ops_done=self.runtime._sticky_ops_done + 1)
 
+    def _can_use_native_runner(
+        self,
+        policy: AdaptiveHandoffPolicy | None,
+        op_overrides: dict[str, dict[str, Any]] | None,
+    ) -> bool:
+        if self.use_native_runner is False:
+            return False
+        if not self.use_uma:
+            if self.use_native_runner is True:
+                raise ValueError("use_native_runner=True requires use_uma=True")
+            return False
+        if self.runtime._clock is not time.perf_counter:
+            if self.use_native_runner is True:
+                raise ValueError("use_native_runner=True is incompatible with a custom runtime clock")
+            return False
+        if not has_native_handoff_pipeline():
+            if self.use_native_runner is True:
+                raise RuntimeError("Native handoff pipeline C++ runner is not built/registered")
+            return False
+        if not self.runtime.policy.use_native_monitor or (policy is not None and not policy.use_native_monitor):
+            if self.use_native_runner is True:
+                raise ValueError("use_native_runner=True requires use_native_monitor=True")
+            return False
+        for op in self._ops:
+            if op.policy is not None and not op.policy.use_native_monitor:
+                if self.use_native_runner is True:
+                    raise ValueError(f"use_native_runner=True requires use_native_monitor=True on op {op.name!r}")
+                return False
+            if op.executor._get_cpu_call_argv_ptr() == 0:
+                if self.use_native_runner is True:
+                    raise RuntimeError(f"Op {op.name!r} CPU kernel does not expose call_argv")
+                return False
+        if op_overrides:
+            for op_name, ov in op_overrides.items():
+                unsupported = set(ov.keys()) - _NATIVE_SUPPORTED_OVERRIDE_KEYS
+                if unsupported:
+                    if self.use_native_runner is True:
+                        raise ValueError(f"use_native_runner=True does not support override key(s) {sorted(unsupported)} on op {op_name!r}")
+                    return False
+                ov_pol = ov.get("policy")
+                if ov_pol is not None and not ov_pol.use_native_monitor:
+                    if self.use_native_runner is True:
+                        raise ValueError(f"use_native_runner=True requires use_native_monitor=True on override policy for {op_name!r}")
+                    return False
+        return True
+
+    def _ensure_native_pipeline(
+        self,
+        num_cpu_threads: int | None,
+        *,
+        scalars: dict[str, Any] | None = None,
+        op_overrides: dict[str, dict[str, Any]] | None = None,
+    ) -> int:
+        create_fn, update_fn, _, _ = _resolve_native_pipeline_fns()
+        rt = self.runtime
+        overrides = op_overrides or {}
+
+        # Match Python's lazy calibration semantics cleanly before copying caller inputs or launching C++.
+        for idx, op in enumerate(self._ops):
+            ex = op.executor
+            eff_threads = ex._resolve_active_threads(num_cpu_threads)
+            if ex.get_cost_model("uma", eff_threads) is None:
+                ov = overrides.get(op.name, {})
+                has_split_or_vk = ov.get("start_device") == "vulkan" or any(
+                    ov.get(k) is not None for k in ("tile_split", "k_split", "preempt_after_ms")
+                )
+                if not has_split_or_vk:
+                    call_args = self._prepared_uma_args[idx]
+                    op_scalars = ov.get("scalars")
+                    if scalars or op_scalars:
+                        scalar_overrides = self._resolve_op_scalar_overrides(op, scalars, op_scalars)
+                        if scalar_overrides:
+                            call_args = list(call_args)
+                            for s_idx, s_val in scalar_overrides.items():
+                                call_args[s_idx] = s_val
+                    ex.calibrate(*call_args, use_uma=True, num_cpu_threads=eff_threads)
+
+        if self._native_pipeline_id is None:
+            rt_cfg = {
+                "vulkan_device_id": int(rt.vulkan_device_id),
+                "sticky_enter_slowdown": float(rt.sticky_enter_slowdown),
+                "sticky_exit_slowdown": float(rt.sticky_exit_slowdown),
+                "sticky_enter_preemptions": int(rt.sticky_enter_preemptions),
+                "min_sticky_ops": int(rt.min_sticky_ops),
+                "sticky_cooldown_ms": float(rt.sticky_cooldown_ms),
+                "max_sticky_cooldown_ms": float(rt.max_sticky_cooldown_ms),
+                "recovery_confirm_probes": int(rt.recovery_confirm_probes),
+                "ema_alpha": float(rt.ema_alpha),
+                "gpu_degraded_threshold": float(rt.gpu_degraded_threshold),
+                "batch_vulkan_ops": bool(rt.batch_vulkan_ops),
+                "sticky_on_deadline": bool(rt.sticky_on_deadline),
+                "sticky_enter_slow_ops": rt.sticky_enter_slow_ops,
+            }
+            ops_spec: list[dict[str, Any]] = []
+            cost_cache: list[tuple[float, float, float, float, int] | None] = []
+            for idx, op in enumerate(self._ops):
+                ex = op.executor
+                cached_args = self._prepared_uma_args[idx]
+                bindings = self._prepared_op_bindings[idx]
+                eff_threads = ex._resolve_active_threads(num_cpu_threads)
+                model = ex.get_cost_model("uma", eff_threads)
+                cpu_param_vals = [
+                    (
+                        _encode_scalar_i64(ps.dtype, cached_args[ps.idx])
+                        if ps.is_scalar
+                        else _u64_to_i64(bindings[ps.idx].cpu_tensor.data_ptr())
+                    )
+                    for ps in ex._param_specs
+                ]
+                vk_base_args = [
+                    _normalize_vk_scalar(ps.dtype, cached_args[ps.idx]) if ps.is_scalar else bindings[ps.idx].vk_tensor
+                    for ps in ex._param_specs
+                ]
+                mc_kloop = bool(ex.kloop_enabled and ex._multicore_enabled)
+                rm_uma = ex._resume_meta_uma if mc_kloop else None
+                cost_dict = None
+                if model is not None:
+                    cost_dict = {
+                        "total_steps": int(model.total_steps),
+                        "cpu_base_ms": float(model.cpu_base_ms),
+                        "vk_fixed_ms": float(model.vk_fixed_ms),
+                        "vk_full_ms": float(model.vk_full_ms),
+                        "gpu_slowdown_ema": float(model.gpu_slowdown_ema),
+                        "num_gpu_observations": int(model.num_gpu_observations),
+                    }
+                    cost_cache.append(
+                        (
+                            model.cpu_base_ms,
+                            model.vk_fixed_ms,
+                            model.vk_full_ms,
+                            model.gpu_slowdown_ema,
+                            model.num_gpu_observations,
+                        )
+                    )
+                else:
+                    cost_cache.append(None)
+
+                ops_spec.append(
+                    {
+                        "name": op.name,
+                        "cpu_call_argv_ptr": _u64_to_i64(ex._get_cpu_call_argv_ptr()),
+                        "parallel_for_ptr": _u64_to_i64(ex._parallel_for_ptr),
+                        "vk_fn": ex._get_vk_ffi_func() if ex.vulkan_device.exist else None,
+                        "multicore_enabled": bool(ex._multicore_enabled),
+                        "kloop_enabled": bool(ex.kloop_enabled),
+                        "default_num_cpu_threads": int(ex.num_cpu_threads),
+                        "total_tiles": int(ex.grid_info.total_tiles),
+                        "total_steps": int(ex.total_steps),
+                        "progress_stride": int(ex.progress_stride),
+                        "num_k_steps": int(ex.reduction_info.num_k_steps) if ex.reduction_info is not None else 1,
+                        "cpu_param_vals": cpu_param_vals,
+                        "vk_base_args": vk_base_args,
+                        "param_is_scalar": [1 if ps.is_scalar else 0 for ps in ex._param_specs],
+                        "param_dtypes": [ps.dtype for ps in ex._param_specs],
+                        "scalar_name_to_idx": {k: int(v) for k, v in ex._scalar_name_to_idx.items()},
+                        "partial_cpu_addrs": (
+                            [_u64_to_i64(p.cpu_tensor.data_ptr()) for p in ex._partial_states_uma] if ex.kloop_enabled else []
+                        ),
+                        "partial_vks": ([p.vk_tensor for p in ex._partial_states_uma] if ex.kloop_enabled else []),
+                        "resume_meta_cpu_addr": _u64_to_i64(rm_uma.cpu_tensor.data_ptr()) if rm_uma is not None else 0,
+                        "resume_meta_vk": rm_uma.vk_tensor if rm_uma is not None else None,
+                        "default_policy": _policy_to_dict(op.policy) if op.policy is not None else None,
+                        "cost_model": cost_dict,
+                    }
+                )
+            self._native_pipeline_id = int(create_fn({"runtime_config": rt_cfg, "ops": ops_spec}))
+            self._native_cost_cache = cost_cache
+        else:
+            for idx, op in enumerate(self._ops):
+                ex = op.executor
+                eff_threads = ex._resolve_active_threads(num_cpu_threads)
+                model = ex.get_cost_model("uma", eff_threads)
+                if model is not None:
+                    sig = (
+                        model.cpu_base_ms,
+                        model.vk_fixed_ms,
+                        model.vk_full_ms,
+                        model.gpu_slowdown_ema,
+                        model.num_gpu_observations,
+                    )
+                    if self._native_cost_cache[idx] != sig:
+                        update_fn(
+                            self._native_pipeline_id,
+                            idx,
+                            float(model.cpu_base_ms),
+                            float(model.vk_fixed_ms),
+                            float(model.vk_full_ms),
+                            float(model.gpu_slowdown_ema),
+                            int(model.num_gpu_observations),
+                        )
+                        self._native_cost_cache[idx] = sig
+
+        return self._native_pipeline_id
+
+    def _run_native(
+        self,
+        *,
+        pipeline_id: int,
+        outputs: Sequence[str] | None,
+        gpu_busy: bool,
+        gpu_busy_flag: Any,
+        num_cpu_threads: int | None,
+        overlap_gpu: bool,
+        policy: AdaptiveHandoffPolicy | None,
+        op_overrides: dict[str, dict[str, Any]] | None,
+        scalars: dict[str, Any] | None,
+        return_op_records: bool,
+        t_total0: float,
+    ) -> PipelineResult:
+        _, _, run_fn, _ = _resolve_native_pipeline_fns()
+        rt = self.runtime
+
+        serialized_overrides: dict[str, Any] | None = None
+        if op_overrides:
+            op_by_name = {op.name: op for op in self._ops}
+            serialized_overrides = {}
+            for op_name, ov in op_overrides.items():
+                ov_copy = dict(ov)
+                if "policy" in ov_copy and ov_copy["policy"] is not None:
+                    ov_copy["policy"] = _policy_to_dict(ov_copy["policy"])
+                raw_scalars = ov.get("scalars")
+                if raw_scalars:
+                    op_obj = op_by_name[op_name]
+                    norm_map: dict[str, Any] = {}
+                    for k, v in raw_scalars.items():
+                        s_name = op_obj.executor._param_specs[k].name if isinstance(k, int) else str(k)
+                        norm_map[s_name] = v
+                    ov_copy["scalars"] = norm_map
+                serialized_overrides[op_name] = ov_copy
+
+        run_cfg = {
+            "now_ts": float(rt._clock()),
+            "state": rt.state,
+            "cpu_slowdown_ema": float(rt.cpu_slowdown_ema),
+            "gpu_slowdown_ema": float(rt.gpu_slowdown_ema),
+            "consecutive_preemptions": int(rt._consecutive_preemptions),
+            "consecutive_slow_ops": int(rt._consecutive_slow_ops),
+            "sticky_ops_done": int(rt._sticky_ops_done),
+            "sticky_enter_ts": float(rt._sticky_enter_ts),
+            "backoff_level": int(rt._backoff_level),
+            "healthy_probe_streak": int(rt._healthy_probe_streak),
+            "pending_vulkan_sync": bool(rt._pending_vulkan_sync),
+            "total_ops_executed": int(rt._total_ops_executed),
+            "total_gpu_sticky_ops": int(rt._total_gpu_sticky_ops),
+            "total_preemptions": int(rt._total_preemptions),
+            "total_recoveries": int(rt._total_recoveries),
+            "gpu_busy": bool(gpu_busy),
+            "gpu_busy_flag_addr": _u64_to_i64(gpu_busy_flag.data_ptr()) if gpu_busy_flag is not None else 0,
+            "num_cpu_threads": int(num_cpu_threads) if num_cpu_threads is not None else 0,
+            "overlap_gpu": bool(overlap_gpu),
+            "return_op_records": bool(return_op_records),
+            "runtime_policy": _policy_to_dict(rt.policy),
+            "call_policy": _policy_to_dict(policy) if policy is not None else None,
+            "scalars": dict(scalars) if scalars else None,
+            "op_overrides": serialized_overrides,
+        }
+
+        native_res = run_fn(pipeline_id, run_cfg)
+
+        rt.state = str(native_res["state"])
+        rt.cpu_slowdown_ema = float(native_res["cpu_slowdown_ema"])
+        rt.gpu_slowdown_ema = float(native_res["gpu_slowdown_ema"])
+        rt._consecutive_preemptions = int(native_res["consecutive_preemptions"])
+        rt._consecutive_slow_ops = int(native_res["consecutive_slow_ops"])
+        rt._sticky_ops_done = int(native_res["sticky_ops_done"])
+        rt._sticky_enter_ts = float(native_res["sticky_enter_ts"])
+        rt._backoff_level = int(native_res["backoff_level"])
+        rt._healthy_probe_streak = int(native_res["healthy_probe_streak"])
+        rt._pending_vulkan_sync = bool(native_res["pending_vulkan_sync"])
+        rt._total_ops_executed = int(native_res["total_ops_executed"])
+        rt._total_gpu_sticky_ops = int(native_res["total_gpu_sticky_ops"])
+        rt._total_preemptions = int(native_res["total_preemptions"])
+        rt._total_recoveries = int(native_res["total_recoveries"])
+
+        op_emas = native_res["op_gpu_emas"]
+        op_obs = native_res["op_gpu_obs"]
+        for idx, op in enumerate(self._ops):
+            eff_threads = op.executor._resolve_active_threads(num_cpu_threads)
+            model = op.executor.get_cost_model("uma", eff_threads)
+            if model is not None:
+                model.gpu_slowdown_ema = float(op_emas[idx])
+                model.num_gpu_observations = int(op_obs[idx])
+                self._native_cost_cache[idx] = (
+                    model.cpu_base_ms,
+                    model.vk_fixed_ms,
+                    model.vk_full_ms,
+                    model.gpu_slowdown_ema,
+                    model.num_gpu_observations,
+                )
+
+        records: list[PipelineOpRecord] = []
+        if return_op_records:
+            raw_records = native_res["records"]
+            for op, r in zip(self._ops, raw_records):
+                op_outputs = [self._uma_slots[out_name].cpu_tensor for out_name in op.outputs]
+                h_res = HandoffResult(
+                    outputs=op_outputs,
+                    cpu_tiles=int(r["cpu_tiles"]),
+                    gpu_tiles=int(r["gpu_tiles"]),
+                    total_tiles=int(r["total_tiles"]),
+                    preempted=bool(r["preempted"]),
+                    cpu_ms=float(r["cpu_ms"]),
+                    vk_upload_ms=0.0,
+                    vk_kernel_ms=float(r["vk_kernel_ms"]),
+                    vk_copyback_ms=0.0,
+                    total_ms=float(r["total_ms"]),
+                    completed_k=int(r["completed_k"]),
+                    total_k_steps=int(r["total_k_steps"]),
+                    zero_copy_uma=True,
+                    trigger_reason=str(r["trigger_reason"]),
+                    trigger_time_ms=float(r["trigger_time_ms"]),
+                    observed_cpu_rate=float(r["observed_cpu_rate"]),
+                    peak_slowdown=float(r["peak_slowdown"]),
+                    est_cpu_rem_ms=float(r["est_cpu_rem_ms"]),
+                    est_vk_rem_ms=float(r["est_vk_rem_ms"]),
+                    monitor_polls=int(r["monitor_polls"]),
+                    num_cpu_threads=int(r["num_cpu_threads"]),
+                    partial_tiles_resumed=int(r["partial_tiles_resumed"]),
+                    overlapped_gpu=bool(r["overlapped_gpu"]),
+                    start_device=str(r["start_device"]),
+                    deferred_vulkan_sync=bool(r["deferred_vulkan_sync"]),
+                )
+                records.append(
+                    PipelineOpRecord(
+                        name=str(r["name"]),
+                        result=h_res,
+                        runtime_state_before=str(r["state_before"]),
+                        runtime_state_after=str(r["state_after"]),
+                        start_device=str(r["start_device"]),
+                        deferred_vulkan_sync=bool(r["deferred_vulkan_sync"]),
+                    )
+                )
+
+        out_names = tuple(outputs) if outputs is not None else self._default_output_names()
+        collected_outputs = {name: self._uma_slots[name].cpu_tensor for name in out_names}
+        return PipelineResult(
+            outputs=collected_outputs,
+            op_records=records,
+            total_ms=(time.perf_counter() - t_total0) * 1000.0,
+            vulkan_flush_ms=float(native_res["vulkan_flush_ms"]),
+            num_cpu_only_ops=int(native_res["num_cpu_only_ops"]),
+            num_preempted_ops=int(native_res["num_preempted_ops"]),
+            num_gpu_sticky_ops=int(native_res["num_gpu_sticky_ops"]),
+            num_cpu_probe_ops=int(native_res["num_cpu_probe_ops"]),
+            final_runtime_state=rt.state,
+            cpu_slowdown_ema=rt.cpu_slowdown_ema,
+            gpu_slowdown_ema=rt.gpu_slowdown_ema,
+        )
+
     def run(
         self,
         inputs: dict[str, Any] | None = None,
@@ -848,12 +1317,41 @@ class HandoffPipeline:
         policy: AdaptiveHandoffPolicy | None = None,
         op_overrides: dict[str, dict[str, Any]] | None = None,
         scalars: dict[str, Any] | None = None,
+        return_op_records: bool = True,
     ) -> PipelineResult:
         """Execute all pipeline operators in sequence and return CPU-coherent outputs."""
         if not self._ops:
             raise RuntimeError("Cannot run an empty HandoffPipeline")
 
         t_total0 = time.perf_counter()
+        use_native = self._can_use_native_runner(policy, op_overrides)
+        if use_native:
+            if not self._uma_prepared:
+                self.prepare_uma()
+            pipeline_id = self._ensure_native_pipeline(
+                num_cpu_threads,
+                scalars=scalars,
+                op_overrides=op_overrides,
+            )
+            if inputs:
+                for name, src in inputs.items():
+                    if name not in self._uma_slots:
+                        raise KeyError(f"Unknown pipeline input {name!r}")
+                    self._copy_if_needed(self._uma_slots[name].cpu_tensor, src)
+            return self._run_native(
+                pipeline_id=pipeline_id,
+                outputs=outputs,
+                gpu_busy=gpu_busy,
+                gpu_busy_flag=gpu_busy_flag,
+                num_cpu_threads=num_cpu_threads,
+                overlap_gpu=overlap_gpu,
+                policy=policy,
+                op_overrides=op_overrides,
+                scalars=scalars,
+                return_op_records=return_op_records,
+                t_total0=t_total0,
+            )
+
         if self.use_uma:
             if not self._uma_prepared:
                 self.prepare_uma()
@@ -942,7 +1440,7 @@ class HandoffPipeline:
         total_ms = (time.perf_counter() - t_total0) * 1000.0
         return PipelineResult(
             outputs=collected_outputs,
-            op_records=records,
+            op_records=records if return_op_records else [],
             total_ms=total_ms,
             vulkan_flush_ms=flush_ms,
             num_cpu_only_ops=num_cpu_only,

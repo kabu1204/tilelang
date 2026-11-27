@@ -30,12 +30,13 @@ TileLang includes a single-source heterogeneous execution framework (`tilelang.h
 | --- | --- | --- |
 | AST Analysis | [`tilelang/handoff/analysis.py`](../../tilelang/handoff/analysis.py) | Extracts `KernelGridInfo`, `OutputTileSpec` (`row_major_2d`, `linear_1d`, `contiguous_slabs`, `full`), and multi-buffer `ReductionLoopInfo`. |
 | IR Transforms | [`tilelang/handoff/transforms.py`](../../tilelang/handoff/transforms.py) | Generates single-core and multi-core work-stealing CPU (`tl_atomic_claim_tile_i32`) and offset-resumable Vulkan `PrimFunc`s. |
-| Executor | [`tilelang/handoff/executor.py`](../../tilelang/handoff/executor.py) | `PreemptiveTileHandoffExecutor` and `compile_preemptive_tile_handoff`; caches parameter specs, CPU control scratchpads, and raw Vulkan FFI callables. |
+| Executor | [`tilelang/handoff/executor.py`](../../tilelang/handoff/executor.py) | `PreemptiveTileHandoffExecutor` and `compile_preemptive_tile_handoff`; caches parameter specs, CPU control scratchpads, `call_argv` entry pointers, and raw Vulkan FFI callables. |
+| Quantized & RoPE | [`tilelang/handoff/quant.py`](../../tilelang/handoff/quant.py) | Single-source `W4A16` (`uint32` 8-nibble pack, group scales), `W8A16` (`int8`), and half-split `RoPE` kernels plus packing and reference helpers. |
 | Staging Copyback | [`tilelang/handoff/copyback.py`](../../tilelang/handoff/copyback.py) | Disjoint tail and scattered resumed-tile host copyback for non-UMA staging modes (`prestaged` / `ondemand`). |
 | Scheduler & Monitor | [`tilelang/handoff/scheduler.py`](../../tilelang/handoff/scheduler.py) | `HandoffCostModel`, `AdaptiveHandoffPolicy`, `HandoffMonitorHandle` (RAII context manager), and native pool/monitor FFI bindings. |
-| Pipeline Runtime | [`tilelang/handoff/pipeline.py`](../../tilelang/handoff/pipeline.py) | `HandoffRuntime` (cross-op sticky GPU hysteresis + backoff) and `HandoffPipeline` (shared UMA slot graph, aliases, batched sync, dynamic scalars). |
-| UMA Runtime | [`tilelang/handoff/uma.py`](../../tilelang/handoff/uma.py) & [`src/vulkan/uma_buffer.cc`](../../src/vulkan/uma_buffer.cc) | Shared `HOST_VISIBLE \| HOST_COHERENT` `VkDeviceMemory` wrapped as paired CPU `torch.Tensor` and Vulkan `TVMTensor`. |
-| Native Runtime | [`src/runtime/handoff_monitor.cc`](../../src/runtime/handoff_monitor.cc) & [`src/runtime/handoff_pool.cc`](../../src/runtime/handoff_pool.cc) | Resident C++ monitor pool (`ResidentMonitorWorker`), microsecond-accurate deadline/adaptive polling, atomic stop-bit freezing, and persistent CPU worker pool. |
+| Pipeline Runtime | [`tilelang/handoff/pipeline.py`](../../tilelang/handoff/pipeline.py) | `HandoffRuntime` (cross-op sticky GPU hysteresis + backoff) and `HandoffPipeline` (shared UMA slot graph, aliases, C++ hot-path runner via `use_native_runner`, batched sync, dynamic scalars). |
+| UMA Runtime | [`tilelang/handoff/uma.py`](../../tilelang/handoff/uma.py) & [`src/vulkan/uma_buffer.cc`](../../src/vulkan/uma_buffer.cc) | Shared `HOST_VISIBLE \| HOST_COHERENT` `VkDeviceMemory` wrapped as paired CPU `torch.Tensor` and Vulkan `TVMTensor` (`float16`/`float32`/`int8`/`uint8`/`int32`/`uint32`). |
+| Native Runtime | [`src/runtime/handoff_internal.h`](../../src/runtime/handoff_internal.h), [`src/runtime/handoff_monitor.cc`](../../src/runtime/handoff_monitor.cc), [`src/runtime/handoff_pipeline.cc`](../../src/runtime/handoff_pipeline.cc), [`src/runtime/handoff_pool.cc`](../../src/runtime/handoff_pool.cc) | Resident C++ monitor pool (`ResidentMonitorWorker`), microsecond-accurate deadline/adaptive polling, C++ `NativePipeline` hot-path runner (`call_argv` + direct Vulkan dispatch), and persistent CPU worker pool. |
 
 ---
 
@@ -57,7 +58,8 @@ TileLang includes a single-source heterogeneous execution framework (`tilelang.h
 ### 4. Cross-Op Sticky Hysteresis (`HandoffRuntime` & `HandoffPipeline`)
 - `HandoffRuntime` tracks `cpu_slowdown_ema` and `gpu_slowdown_ema` with a Schmitt-trigger state machine (`"cpu"` → `"gpu_sticky"` → `"cpu_probe"`).
 - Under sustained CPU contention, downstream operators start directly on Vulkan (`start_device="vulkan"`), deferring `sync_vulkan_uma` across consecutive UMA operators (`batch_vulkan_ops=True`) until a CPU boundary or pipeline end.
-- `HandoffPipeline.run(..., scalars={...})` supports dynamic per-run scalar overrides (such as autoregressive decode `kv_pos` / `kv_len`) without recompiling or rebinding UMA buffers.
+- `HandoffPipeline` compiles to a native C++ `NativePipeline` (`use_native_runner="auto"`) that dispatches `TLCPUSourceWrapper::call_argv`, monitors, and Vulkan FFI kernels across hundreds of operators with zero per-op Python loop overhead; pass `return_op_records=False` to skip per-op telemetry materialization on latency-sensitive LLM decode loops.
+- `HandoffPipeline.run(..., scalars={...})` supports dynamic per-run scalar overrides (such as autoregressive decode `pos_offset` / `kv_pos` / `kv_len`) patched directly inside C++ without recompiling or rebinding UMA buffers.
 
 ---
 
@@ -123,6 +125,7 @@ python -m pytest \
   testing/python/vulkan/test_vulkan_preemptive_handoff.py \
   testing/python/cpu/test_tilelang_cpu_dual_target.py -ra
 
-# Run Step 1-8 reproducible handoff benchmarks (see benchmark/handoff/README.md)
+# Run Step 1-9 reproducible handoff benchmarks (see benchmark/handoff/README.md)
 python benchmark/handoff/bench_step8_llm_decode_and_resident_monitor.py
+python benchmark/handoff/bench_step9_w4a16_llm_and_cpp_pipeline.py
 ```

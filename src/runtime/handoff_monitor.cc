@@ -4,6 +4,8 @@
  *        overlap launch for adaptive CPU->Vulkan handoff.
  */
 
+#include "handoff_internal.h"
+
 #include <tvm/ffi/container/array.h>
 #include <tvm/ffi/container/map.h>
 #include <tvm/ffi/error.h>
@@ -36,61 +38,6 @@ namespace handoff {
 
 namespace {
 
-constexpr int32_t kNextTileStopBit = 0x40000000;
-constexpr int32_t kNextTileMask = 0x3FFFFFFF;
-
-inline void CpuRelax() {
-#if defined(__aarch64__) || defined(_M_ARM64)
-  asm volatile("yield" ::: "memory");
-#elif defined(__x86_64__) || defined(_M_X64)
-  __builtin_ia32_pause();
-#else
-  std::this_thread::yield();
-#endif
-}
-
-inline int32_t LoadVolatileInt32(const volatile int32_t *ptr) {
-#if defined(__GNUC__) || defined(__clang__)
-  return __atomic_load_n(ptr, __ATOMIC_ACQUIRE);
-#else
-  int32_t val = *ptr;
-  std::atomic_thread_fence(std::memory_order_acquire);
-  return val;
-#endif
-}
-
-inline int64_t LoadVolatileInt64(const volatile int64_t *ptr) {
-#if defined(__GNUC__) || defined(__clang__)
-  return __atomic_load_n(ptr, __ATOMIC_ACQUIRE);
-#else
-  int64_t val = *ptr;
-  std::atomic_thread_fence(std::memory_order_acquire);
-  return val;
-#endif
-}
-
-inline void StoreVolatileInt32(volatile int32_t *ptr, int32_t val) {
-#if defined(__GNUC__) || defined(__clang__)
-  __atomic_store_n(ptr, val, __ATOMIC_RELEASE);
-#else
-  std::atomic_thread_fence(std::memory_order_release);
-  *ptr = val;
-#endif
-}
-
-inline int32_t AtomicFreezeNextTile(int32_t *ptr, int32_t cpu_tile_end) {
-#if defined(__GNUC__) || defined(__clang__)
-  const int32_t prev =
-      __atomic_fetch_or(ptr, kNextTileStopBit, __ATOMIC_ACQ_REL);
-  return std::min(prev & kNextTileMask, cpu_tile_end);
-#else
-  auto *atom = reinterpret_cast<std::atomic<int32_t> *>(ptr);
-  const int32_t prev =
-      atom->fetch_or(kNextTileStopBit, std::memory_order_acq_rel);
-  return std::min(prev & kNextTileMask, cpu_tile_end);
-#endif
-}
-
 const ffi::Function &GetCopyFromBytesFn() {
   static const auto *fn = new ffi::Function(
       ffi::Function::GetGlobalRequired("runtime.TVMTensorCopyFromBytes"));
@@ -102,60 +49,6 @@ const std::optional<ffi::Function> &GetSyncUmaFn() {
       ffi::Function::GetGlobal("tl.vulkan.sync_uma"));
   return *fn;
 }
-
-struct MonitorConfig {
-  volatile int32_t *flag_ptr{nullptr};
-  const volatile void *progress_ptr{nullptr};
-  int32_t progress_elem_bytes{0};
-  const volatile int32_t *gpu_busy_ptr{nullptr};
-  std::string mode{"slowdown"};
-  int64_t total_steps{1};
-  int64_t progress_stride{1};
-  double deadline_ms{0.0};
-  double sla_ms{0.0};
-  double poll_interval_ms{0.5};
-  double warmup_observe_ms{1.0};
-  double window_ms{1.5};
-  double cpu_rate_base{1.0};
-  double vk_fixed_ms{0.0};
-  double vk_full_ms{0.0};
-  double gpu_slowdown_ema{1.0};
-  double gpu_busy_penalty_ms{1e6};
-  double slowdown_threshold{1.35};
-  int32_t consecutive_slow_polls{2};
-  double stall_threshold_ms{2.0};
-  double min_savings_ms{0.5};
-  double min_remaining_fraction{0.02};
-
-  // Optional zero-GIL C++ overlap dispatch config.
-  int32_t *next_tile_ptr{nullptr};
-  int32_t cpu_tile_end{0};
-  int32_t total_tiles{0};
-  int32_t vulkan_device_id{0};
-  std::string overlap_mode{"none"};
-  ffi::Function vk_fn{nullptr};
-  ffi::Array<ffi::Any> vk_base_args;
-  ffi::Array<ffi::Any> upload_vk_tensors;
-  ffi::Array<int64_t> upload_host_addrs;
-  ffi::Array<int64_t> upload_nbytes;
-};
-
-struct MonitorTelemetry {
-  bool triggered{false};
-  std::string trigger_reason{"none"};
-  double trigger_time_ms{0.0};
-  double observed_rate{0.0};
-  double peak_slowdown{1.0};
-  double est_cpu_rem_ms{0.0};
-  double est_vk_rem_ms{0.0};
-  int64_t poll_count{0};
-  bool overlapped_gpu{false};
-  bool inputs_uploaded{false};
-  int32_t frozen_tail{-1};
-  double vk_upload_ms{0.0};
-  double vk_kernel_ms{0.0};
-  std::string overlap_error;
-};
 
 class ResidentMonitorWorker {
 public:
@@ -359,11 +252,7 @@ private:
               &rv);
 
           if (cfg_.overlap_mode == "outer_uma") {
-            if (const auto &sync_uma = GetSyncUmaFn()) {
-              (*sync_uma)(cfg_.vulkan_device_id);
-            } else {
-              tvm::runtime::DeviceAPI::Get(vk_dev)->StreamSync(vk_dev, nullptr);
-            }
+            SyncVulkanUMA(cfg_.vulkan_device_id);
           } else {
             tvm::runtime::DeviceAPI::Get(vk_dev)->StreamSync(vk_dev, nullptr);
           }
@@ -780,7 +669,56 @@ int64_t StartMonitorPacked(const ffi::PackedArgs &args) {
       args[22].type_index() != ffi::TypeIndex::kTVMFFINone) {
     ParseOverlapConfig(args[22].cast<ffi::Map<ffi::String, ffi::Any>>(), &cfg);
   }
+  return StartMonitorSession(std::move(cfg));
+}
 
+ffi::Map<ffi::String, ffi::Any> StopMonitor(int64_t session_id) {
+  const MonitorTelemetry t = StopMonitorSession(session_id);
+  ffi::Map<ffi::String, ffi::Any> out;
+  out.Set("triggered", t.triggered);
+  out.Set("trigger_reason", ffi::String(t.trigger_reason));
+  out.Set("trigger_time_ms", t.trigger_time_ms);
+  out.Set("observed_rate", t.observed_rate);
+  out.Set("peak_slowdown", t.peak_slowdown);
+  out.Set("est_cpu_rem_ms", t.est_cpu_rem_ms);
+  out.Set("est_vk_rem_ms", t.est_vk_rem_ms);
+  out.Set("poll_count", t.poll_count);
+  out.Set("overlapped_gpu", t.overlapped_gpu);
+  out.Set("inputs_uploaded", t.inputs_uploaded);
+  out.Set("frozen_tail", static_cast<int64_t>(t.frozen_tail));
+  out.Set("vk_upload_ms", t.vk_upload_ms);
+  out.Set("vk_kernel_ms", t.vk_kernel_ms);
+  out.Set("overlap_error", ffi::String(t.overlap_error));
+  return out;
+}
+
+int64_t WarmupMonitor(int32_t count) { return WarmupMonitorPool(count); }
+
+ffi::Map<ffi::String, int64_t> GetMonitorStats() {
+  auto &registry = GetMonitorRegistry();
+  std::lock_guard<std::mutex> lock(registry.mu);
+  ffi::Map<ffi::String, int64_t> stats;
+  stats.Set("resident_idle",
+            static_cast<int64_t>(registry.idle_workers.size()));
+  stats.Set("active_sessions",
+            static_cast<int64_t>(registry.active_sessions.size()));
+  stats.Set("total_spawns", registry.total_spawns);
+  stats.Set("total_reuses", registry.total_reuses);
+  return stats;
+}
+
+} // namespace
+
+void SyncVulkanUMA(int32_t device_id) {
+  if (const auto &sync_uma = GetSyncUmaFn()) {
+    (*sync_uma)(device_id);
+  } else {
+    const DLDevice vk_dev{kDLVulkan, device_id};
+    tvm::runtime::DeviceAPI::Get(vk_dev)->StreamSync(vk_dev, nullptr);
+  }
+}
+
+int64_t StartMonitorSession(MonitorConfig cfg) {
   auto &registry = GetMonitorRegistry();
   std::unique_ptr<ResidentMonitorWorker> worker;
   int64_t session_id = 0;
@@ -808,7 +746,7 @@ int64_t StartMonitorPacked(const ffi::PackedArgs &args) {
   return session_id;
 }
 
-ffi::Map<ffi::String, ffi::Any> StopMonitor(int64_t session_id) {
+MonitorTelemetry StopMonitorSession(int64_t session_id) {
   std::unique_ptr<ResidentMonitorWorker> worker;
   {
     auto &registry = GetMonitorRegistry();
@@ -820,7 +758,7 @@ ffi::Map<ffi::String, ffi::Any> StopMonitor(int64_t session_id) {
     registry.active_sessions.erase(it);
   }
 
-  const MonitorTelemetry t = worker->StopAndCollect();
+  MonitorTelemetry t = worker->StopAndCollect();
   {
     auto &registry = GetMonitorRegistry();
     std::lock_guard<std::mutex> lock(registry.mu);
@@ -828,27 +766,10 @@ ffi::Map<ffi::String, ffi::Any> StopMonitor(int64_t session_id) {
       registry.idle_workers.push_back(std::move(worker));
     }
   }
-  // Drop any worker beyond kMaxIdleMonitorWorkers outside registry.mu so
-  // ~ResidentMonitorWorker() (worker_.join()) never stalls other callers.
-  ffi::Map<ffi::String, ffi::Any> out;
-  out.Set("triggered", t.triggered);
-  out.Set("trigger_reason", ffi::String(t.trigger_reason));
-  out.Set("trigger_time_ms", t.trigger_time_ms);
-  out.Set("observed_rate", t.observed_rate);
-  out.Set("peak_slowdown", t.peak_slowdown);
-  out.Set("est_cpu_rem_ms", t.est_cpu_rem_ms);
-  out.Set("est_vk_rem_ms", t.est_vk_rem_ms);
-  out.Set("poll_count", t.poll_count);
-  out.Set("overlapped_gpu", t.overlapped_gpu);
-  out.Set("inputs_uploaded", t.inputs_uploaded);
-  out.Set("frozen_tail", static_cast<int64_t>(t.frozen_tail));
-  out.Set("vk_upload_ms", t.vk_upload_ms);
-  out.Set("vk_kernel_ms", t.vk_kernel_ms);
-  out.Set("overlap_error", ffi::String(t.overlap_error));
-  return out;
+  return t;
 }
 
-int64_t WarmupMonitor(int32_t count) {
+int64_t WarmupMonitorPool(int32_t count) {
   const size_t target = static_cast<size_t>(std::clamp<int32_t>(
       count, 1, static_cast<int32_t>(kMaxIdleMonitorWorkers)));
   auto &registry = GetMonitorRegistry();
@@ -880,21 +801,6 @@ int64_t WarmupMonitor(int32_t count) {
   }
   return static_cast<int64_t>(registry.idle_workers.size());
 }
-
-ffi::Map<ffi::String, int64_t> GetMonitorStats() {
-  auto &registry = GetMonitorRegistry();
-  std::lock_guard<std::mutex> lock(registry.mu);
-  ffi::Map<ffi::String, int64_t> stats;
-  stats.Set("resident_idle",
-            static_cast<int64_t>(registry.idle_workers.size()));
-  stats.Set("active_sessions",
-            static_cast<int64_t>(registry.active_sessions.size()));
-  stats.Set("total_spawns", registry.total_spawns);
-  stats.Set("total_reuses", registry.total_reuses);
-  return stats;
-}
-
-} // namespace
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = tvm::ffi::reflection;

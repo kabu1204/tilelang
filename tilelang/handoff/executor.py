@@ -206,6 +206,7 @@ class PreemptiveTileHandoffExecutor:
         self._kloop_uma_ready: bool = False
         self._vulkan_warmed_up: bool = False
         self._vk_ffi_fn: Any = None
+        self._cpu_call_argv_ptr: int | None = None
         self._cost_models: dict[tuple[ExecutionMode, int], HandoffCostModel] = {}
         self._control_scratchpad: _ControlScratchpad | None = None
         self._scratch_in_use: bool = False
@@ -261,6 +262,20 @@ class PreemptiveTileHandoffExecutor:
             fn = self.vulkan_kernel
         self._vk_ffi_fn = fn
         return fn
+
+    def _get_cpu_call_argv_ptr(self) -> int:
+        """Return and cache the C symbol address of ``call_argv(const uint64_t*)`` for ``self.cpu_kernel``."""
+        if self._cpu_call_argv_ptr is not None:
+            return self._cpu_call_argv_ptr
+        ptr = 0
+        adapter = getattr(self.cpu_kernel, "adapter", None)
+        lib = getattr(adapter, "lib", None) if adapter is not None else None
+        if lib is not None and hasattr(lib, "call_argv"):
+            import ctypes
+
+            ptr = int(ctypes.cast(lib.call_argv, ctypes.c_void_p).value or 0)
+        self._cpu_call_argv_ptr = ptr
+        return ptr
 
     def _ensure_kloop_uma_buffers(self) -> None:
         if not self.kloop_enabled or self._kloop_uma_ready:

@@ -747,6 +747,7 @@ class TLCPUSourceWrapper:
         "uint8": "uint8_t",
         "int16": "int16_t",
         "uint16": "uint16_t",
+        "uint32": "uint32_t",
         "int64": "int64_t",
         "uint64": "uint64_t",
         "float64": "double",
@@ -834,6 +835,31 @@ class TLCPUSourceWrapper:
                         call_args.append(match)
             return call_args
 
+        def _unpack_argv_arg(idx: int, ctype: str) -> str:
+            if ctype.endswith("*"):
+                return f"reinterpret_cast<{ctype}>(static_cast<uintptr_t>(_tl_argv[{idx}]))"
+            if ctype == "float":
+                return f"tl_bits_to_f32(_tl_argv[{idx}])"
+            if ctype == "double":
+                return f"tl_bits_to_f64(_tl_argv[{idx}])"
+            if ctype == "half":
+                return f"static_cast<half>(tl_bits_to_f32(_tl_argv[{idx}]))"
+            if ctype == "bool":
+                return f"(_tl_argv[{idx}] != 0)"
+            if ctype in ("int8_t", "int16_t", "int32_t", "int64_t"):
+                return f"static_cast<{ctype}>(static_cast<int64_t>(_tl_argv[{idx}]))"
+            return f"static_cast<{ctype}>(_tl_argv[{idx}])"
+
+        call_argv_args = ", ".join(_unpack_argv_arg(i, arg["type"]) for i, arg in enumerate(function_args))
+        call_argv_func = textwrap.dedent(f"""
+            #ifdef __cplusplus
+            extern "C"
+            #endif
+            int32_t call_argv(const uint64_t* _tl_argv) {{
+              return call({call_argv_args});
+            }}
+        """)
+
         _call_str = """"""
         parallel_launch = bool(self.prim_func.attrs and self.prim_func.attrs.get("tl_cpu_parallel_launch", False))
 
@@ -885,7 +911,7 @@ class TLCPUSourceWrapper:
                   return _ctx.status.load(std::memory_order_acquire);
                 }}
             """)
-            return host_func
+            return host_func + call_argv_func
 
         for function_name, _ in function_informations.items():
             # Find the location of the global kernel function in the code
@@ -902,7 +928,7 @@ class TLCPUSourceWrapper:
 
         # Wrap the kernel dispatch logic in an external C function
         host_func = self.CALL_PREFIX.format(def_args, _call_str)
-        return host_func
+        return host_func + call_argv_func
 
     def parse_source_information(self):
         self.device_mod, self.host_mod = _require_lowered_modules(self.device_mod, self.host_mod)

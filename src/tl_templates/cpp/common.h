@@ -80,7 +80,92 @@ template <typename T, int N> struct vec_type {
       data[i] /= o.data[i];
     return *this;
   }
+  vec_type operator~() const {
+    vec_type r;
+    for (int i = 0; i < N; i++)
+      r.data[i] = ~data[i];
+    return r;
+  }
+  vec_type operator&(const vec_type &o) const {
+    vec_type r;
+    for (int i = 0; i < N; i++)
+      r.data[i] = data[i] & o.data[i];
+    return r;
+  }
+  vec_type operator|(const vec_type &o) const {
+    vec_type r;
+    for (int i = 0; i < N; i++)
+      r.data[i] = data[i] | o.data[i];
+    return r;
+  }
+  vec_type operator^(const vec_type &o) const {
+    vec_type r;
+    for (int i = 0; i < N; i++)
+      r.data[i] = data[i] ^ o.data[i];
+    return r;
+  }
+  vec_type operator<<(const vec_type &o) const {
+    vec_type r;
+    for (int i = 0; i < N; i++)
+      r.data[i] = data[i] << o.data[i];
+    return r;
+  }
+  vec_type operator>>(const vec_type &o) const {
+    vec_type r;
+    for (int i = 0; i < N; i++)
+      r.data[i] = data[i] >> o.data[i];
+    return r;
+  }
+  vec_type operator%(const vec_type &o) const {
+    vec_type r;
+    for (int i = 0; i < N; i++)
+      r.data[i] = data[i] % o.data[i];
+    return r;
+  }
+  vec_type &operator&=(const vec_type &o) {
+    for (int i = 0; i < N; i++)
+      data[i] &= o.data[i];
+    return *this;
+  }
+  vec_type &operator|=(const vec_type &o) {
+    for (int i = 0; i < N; i++)
+      data[i] |= o.data[i];
+    return *this;
+  }
+  vec_type &operator^=(const vec_type &o) {
+    for (int i = 0; i < N; i++)
+      data[i] ^= o.data[i];
+    return *this;
+  }
+  vec_type &operator<<=(const vec_type &o) {
+    for (int i = 0; i < N; i++)
+      data[i] <<= o.data[i];
+    return *this;
+  }
+  vec_type &operator>>=(const vec_type &o) {
+    for (int i = 0; i < N; i++)
+      data[i] >>= o.data[i];
+    return *this;
+  }
+  vec_type &operator%=(const vec_type &o) {
+    for (int i = 0; i < N; i++)
+      data[i] %= o.data[i];
+    return *this;
+  }
 };
+
+inline float tl_bits_to_f32(uint64_t bits) {
+  uint32_t u = static_cast<uint32_t>(bits);
+  float v;
+  memcpy(&v, &u, sizeof(v));
+  return v;
+}
+
+inline double tl_bits_to_f64(uint64_t bits) {
+  double v;
+  memcpy(&v, &bits, sizeof(v));
+  return v;
+}
 
 #define TL_DEFINE_VEC(T)                                                       \
   using T##2 = vec_type<T, 2>;                                                 \

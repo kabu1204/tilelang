@@ -1,11 +1,14 @@
 """Tests for tile-granularity preemptive CPU -> Vulkan GPU handoff."""
 
 import ctypes
+import importlib.util
 import math
+from pathlib import Path
 import statistics
 import threading
 import time
 
+import numpy as np
 import pytest
 import torch
 
@@ -19,18 +22,28 @@ from tilelang.handoff import (
     HandoffPipeline,
     HandoffRuntime,
     alloc_uma_tensor_pair,
+    apply_rope_reference,
     compile_preemptive_tile_handoff,
+    dequant_w4a16_reference,
+    dequant_w8a16_reference,
     get_cpu_hardware_info,
     get_native_monitor_stats,
     has_native_handoff_monitor,
+    has_native_handoff_pipeline,
     has_native_handoff_pool,
     inspect_kernel_grid,
     inspect_reduction_loop,
     make_cpu_kloop_preemptible_prim_func,
     make_cpu_preemptible_prim_func,
+    make_rope_kernel,
     make_vulkan_kloop_multicore_prim_func,
     make_vulkan_kloop_offset_prim_func,
     make_vulkan_offset_prim_func,
+    make_w4a16_gemm_kernel,
+    make_w8a16_gemm_kernel,
+    pack_w4a16_weights,
+    pack_w8a16_weights,
+    precompute_rope_tables,
     query_vulkan_uma_support,
     sync_vulkan_uma,
     warmup_native_handoff_monitor,
@@ -2557,6 +2570,274 @@ def test_executor_control_scratchpad_reentrancy_and_external_output():
 
     res_in_only = ex.run(A, B, tile_split=4, use_uma=True)
     torch.testing.assert_close(res_in_only.output.float(), ref.float(), rtol=1e-2, atol=2e-2)
+
+
+@tilelang.testing.requires_vulkan
+def test_w4a16_and_w8a16_quantized_gemm_and_kloop_handoff():
+    torch.manual_seed(0)
+    M, N, K, group_size = 16, 128, 128, 32
+    A = (torch.randn((M, K), dtype=torch.float32) / math.sqrt(K)).half()
+    W = torch.randn((K, N), dtype=torch.float16) * 0.5
+    bias = torch.randn((N,), dtype=torch.float16) * 0.05
+
+    # W4A16 biased prefill + K-loop handoff
+    qw4, sc4 = pack_w4a16_weights(W, group_size=group_size)
+    assert qw4.shape == (K // 8, N) and qw4.dtype == torch.uint32
+    assert sc4.shape == (K // group_size, N) and sc4.dtype == torch.float16
+    ref4 = (A.float() @ dequant_w4a16_reference(qw4, sc4, group_size).float() + bias.float()).half()
+
+    ex4 = compile_preemptive_tile_handoff(
+        make_w4a16_gemm_kernel(M, N, K, block_M=16, block_N=64, block_K=32, group_size=group_size, has_bias=True),
+        enable_kloop_handoff=True,
+        num_cpu_threads=2,
+    )
+    uma4 = ex4.prepare_uma(A, qw4, sc4, bias)
+    for kw in ({"tile_split": 2}, {"start_device": "vulkan"}, {"tile_split": 1, "k_split": 2}):
+        uma4[-1].zero_()
+        res = ex4.run(*uma4, use_uma=True, **kw)
+        assert (res.output.float() - ref4.float()).abs().max().item() < 2e-2
+
+    # W4A16 decode M=1, block_M=1
+    A1 = (torch.randn((1, K), dtype=torch.float32) / math.sqrt(K)).half()
+    ref1 = (A1.float() @ dequant_w4a16_reference(qw4, sc4, group_size).float()).half()
+    ex1 = compile_preemptive_tile_handoff(
+        make_w4a16_gemm_kernel(1, N, K, block_M=1, block_N=64, block_K=32, group_size=group_size, has_bias=False),
+        enable_kloop_handoff=True,
+        num_cpu_threads=2,
+    )
+    uma1 = ex1.prepare_uma(A1, qw4, sc4)
+    for kw in ({"tile_split": 2}, {"start_device": "vulkan"}, {"tile_split": 1, "k_split": 2}):
+        uma1[-1].zero_()
+        res = ex1.run(*uma1, use_uma=True, **kw)
+        assert (res.output.float() - ref1.float()).abs().max().item() < 2e-2
+
+    # W8A16 biased prefill + K-loop handoff
+    qw8, sc8 = pack_w8a16_weights(W, group_size=group_size)
+    assert qw8.shape == (K, N) and qw8.dtype == torch.int8
+    ref8 = (A.float() @ dequant_w8a16_reference(qw8, sc8, group_size).float() + bias.float()).half()
+    ex8 = compile_preemptive_tile_handoff(
+        make_w8a16_gemm_kernel(M, N, K, block_M=16, block_N=64, block_K=32, group_size=group_size, has_bias=True),
+        enable_kloop_handoff=True,
+        num_cpu_threads=2,
+    )
+    uma8 = ex8.prepare_uma(A, qw8, sc8, bias)
+    for kw in ({"tile_split": 2}, {"start_device": "vulkan"}, {"tile_split": 1, "k_split": 2}):
+        uma8[-1].zero_()
+        res = ex8.run(*uma8, use_uma=True, **kw)
+        assert (res.output.float() - ref8.float()).abs().max().item() < 2e-2
+
+
+@tilelang.testing.requires_vulkan
+def test_rope_kernel_cpu_vulkan_and_dynamic_pos_offset():
+    torch.manual_seed(0)
+    B, H, S, D, MaxPos = 1, 4, 3, 64, 64
+    cos_t, sin_t = precompute_rope_tables(MaxPos, D, rope_theta=1000000.0, dtype="float32")
+    assert cos_t.shape == (MaxPos, D // 2) and cos_t.dtype == torch.float32
+    x = torch.randn((B, H, S, D), dtype=torch.float16)
+
+    ex = compile_preemptive_tile_handoff(make_rope_kernel(B, H, S, D, max_seq_len=MaxPos), num_cpu_threads=2)
+    pipe = HandoffPipeline(HandoffRuntime(), use_uma=True)
+    pipe.add_op("rope", ex, ["x", "cos", "sin"], ["y"], scalars={"pos_offset": 0})
+    pipe.prepare_uma({"x": x, "cos": cos_t, "sin": sin_t})
+    pipe.calibrate(warmup=1, runs=2, scalars={"pos_offset": 0})
+
+    for pos in (0, 19):
+        ref = apply_rope_reference(x, cos_t, sin_t, pos_offset=pos)
+        for ov in ({"tile_split": ex.grid_info.total_tiles}, {"start_device": "vulkan"}):
+            res = pipe.run(outputs=["y"], scalars={"pos_offset": pos}, op_overrides={"rope": ov})
+            torch.testing.assert_close(res.outputs["y"].float(), ref.float(), rtol=5e-3, atol=5e-3)
+    pipe.close()
+
+
+@tilelang.testing.requires_vulkan
+def test_native_cpp_pipeline_runner_parity_and_lifecycle():
+    assert has_native_handoff_pipeline() is True
+    M, N = 64, 64
+    block_M, block_N = 32, 32
+
+    @T.prim_func
+    def scaled_add(X: T.Tensor((M, N), "float16"), W: T.Tensor((M, N), "float16"), scale: T.float32):
+        Y = T.empty((M, N), "float16")
+        with T.Kernel(T.ceildiv(N, block_N), T.ceildiv(M, block_M), threads=64) as (bx, by):
+            for i, j in T.Parallel(block_M, block_N):
+                Y[by * block_M + i, bx * block_N + j] = X[by * block_M + i, bx * block_N + j] + T.cast(
+                    T.cast(W[by * block_M + i, bx * block_N + j], "float32") * scale,
+                    "float16",
+                )
+        return Y
+
+    torch.manual_seed(0)
+    x0 = torch.randn((M, N), dtype=torch.float16) * 0.25
+    w0 = torch.randn((M, N), dtype=torch.float16) * 0.25
+    w1 = torch.randn((M, N), dtype=torch.float16) * 0.25
+    w2 = torch.randn((M, N), dtype=torch.float16) * 0.25
+
+    shared_ex = compile_preemptive_tile_handoff(scaled_add, num_cpu_threads=2)
+
+    def _make_pipe(native_flag: bool | str):
+        rt = HandoffRuntime(
+            policy=AdaptiveHandoffPolicy(mode="slowdown", min_cpu_ms_for_handoff=0.0),
+            sticky_on_deadline=True,
+            min_sticky_ops=1,
+            sticky_cooldown_ms=5000.0,
+            max_sticky_cooldown_ms=5000.0,
+            batch_vulkan_ops=True,
+        )
+        pipe = HandoffPipeline(rt, use_uma=True, use_native_runner=native_flag)
+        pipe.add_op("s0", shared_ex, ["x0", "w0"], ["x1"], scalars={"scale": 1.0})
+        pipe.add_op("s1", shared_ex, ["x1", "w1"], ["x2"], scalars={"scale": 2.0})
+        pipe.add_op("s2", shared_ex, ["x2", "w2"], ["x3"], scalars={"scale": 0.5})
+        pipe.prepare_uma({"w0": w0, "w1": w1, "w2": w2})
+        return rt, pipe
+
+    # Verify lazy calibration before input copy does not overwrite caller inputs on C++ runner.
+    fresh_ex = compile_preemptive_tile_handoff(scaled_add, num_cpu_threads=2)
+    lazy_pipe = HandoffPipeline(HandoffRuntime(), use_uma=True, use_native_runner=True)
+    lazy_pipe.add_op("s0", fresh_ex, ["x0", "w0"], ["x1"], scalars={"scale": 1.5})
+    lazy_pipe.prepare_uma({"w0": w0})
+    res_lazy = lazy_pipe.run(inputs={"x0": x0}, outputs=["x1"])
+    ref_lazy = x0 + (w0.float() * 1.5).half()
+    torch.testing.assert_close(res_lazy.outputs["x1"], ref_lazy, rtol=1e-2, atol=1e-2)
+    lazy_pipe.close()
+
+    rt_py, pipe_py = _make_pipe(False)
+    rt_cpp, pipe_cpp = _make_pipe(True)
+    pipe_py.calibrate(warmup=1, runs=2)
+    pipe_cpp.calibrate(warmup=1, runs=2)
+
+    for step_inputs, kwargs in [
+        ({"x0": x0}, {"outputs": ["x3"]}),
+        (
+            {"x0": x0},
+            {
+                "outputs": ["x3"],
+                "op_overrides": {
+                    "s0": {"preempt_after_ms": 0.0, "scalars": {"scale": 1.5}},
+                    "s2": {"scalars": {"scale": 0.25}},
+                },
+            },
+        ),
+        ({"x0": x0 * 0.5}, {"outputs": ["x3"], "scalars": {"scale": -1.25}}),
+    ]:
+        r_py = pipe_py.run(inputs=step_inputs, **kwargs)
+        r_cpp = pipe_cpp.run(inputs=step_inputs, **kwargs)
+        assert r_cpp.num_cpu_only_ops == r_py.num_cpu_only_ops
+        assert r_cpp.num_preempted_ops == r_py.num_preempted_ops
+        assert r_cpp.num_gpu_sticky_ops == r_py.num_gpu_sticky_ops
+        assert r_cpp.final_runtime_state == r_py.final_runtime_state
+        assert len(r_cpp.op_records) == len(r_py.op_records)
+        torch.testing.assert_close(r_cpp.outputs["x3"], r_py.outputs["x3"], rtol=1e-2, atol=1e-2)
+
+    r_norec = pipe_cpp.run(inputs={"x0": x0}, outputs=["x3"], return_op_records=False)
+    assert r_norec.op_records == []
+    assert r_norec.final_runtime_state == "gpu_sticky"
+    assert r_norec.num_gpu_sticky_ops == 3
+
+    # Auto fallback when use_native_monitor=False; explicit True must fail loudly on unsupported overrides.
+    rt_cpp.reset()
+    auto_pipe = HandoffPipeline(rt_cpp, use_uma=True, use_native_runner="auto")
+    auto_pipe.add_op("s0", shared_ex, ["x0", "w0"], ["x1"], scalars={"scale": 1.0})
+    auto_pipe.prepare_uma({"x0": x0, "w0": w0})
+    assert auto_pipe._can_use_native_runner(AdaptiveHandoffPolicy(use_native_monitor=False), None) is False
+    assert auto_pipe._can_use_native_runner(None, {"s0": {"cost_model": HandoffCostModel(4, 1.0, 0.2, 0.5, "uma")}}) is False
+
+    with pytest.raises(ValueError):
+        pipe_cpp.run(outputs=["x3"], op_overrides={"s0": {"cost_model": HandoffCostModel(4, 1.0, 0.2, 0.5, "uma")}})
+    with pytest.raises(ValueError):
+        pipe_cpp.run(outputs=["x3"], policy=AdaptiveHandoffPolicy(use_native_monitor=False))
+
+    pipe_cpp.close()
+    assert pipe_cpp._native_pipeline_id is None
+    pipe_py.close()
+    auto_pipe.close()
+
+
+@tilelang.testing.requires_vulkan
+def test_gguf_loader_roundtrip_q4_0_and_bpe_tokenizer(tmp_path: Path):
+    loader_path = Path(__file__).resolve().parents[3] / "benchmark" / "handoff" / "gguf_loader.py"
+    spec = importlib.util.spec_from_file_location("tl_test_gguf_loader", loader_path)
+    assert spec is not None and spec.loader is not None
+    gguf_mod = importlib.util.module_from_spec(spec)
+    sys_modules_key = "tl_test_gguf_loader"
+    import sys
+
+    sys.modules[sys_modules_key] = gguf_mod
+    try:
+        spec.loader.exec_module(gguf_mod)
+    finally:
+        sys.modules.pop(sys_modules_key, None)
+
+    torch.manual_seed(0)
+    K, N = 64, 64
+    w_q4_src = np.random.RandomState(0).normal(0.0, 0.4, size=(N, K)).astype(np.float32)
+    w_q8_src = np.random.RandomState(1).normal(0.0, 0.4, size=(N, K)).astype(np.float32)
+    norm_f32 = np.linspace(0.5, 1.5, num=K, dtype=np.float32)
+    bias_f16 = np.linspace(-0.1, 0.1, num=N, dtype=np.float16)
+
+    tokens = ["<|endoftext|>", "H", "e", "l", "o", "He", "llo", "Hel", "lo", "Hello", "Ġworld", "Ġ", "w", "r", "d", "wor", "ld", "world"]
+    merges = ["H e", "l o", "He l", "Hel lo", "Ġ w", "o r", "l d", "wor ld", "Ġ world"]
+    token_types = [3] + [1] * (len(tokens) - 1)
+    gguf_path = tmp_path / "synthetic_qwen2.gguf"
+    gguf_mod.write_synthetic_gguf(
+        gguf_path,
+        metadata={
+            "general.architecture": "qwen2",
+            "general.quantization_version": 2,
+            "qwen2.embedding_length": K,
+            "qwen2.feed_forward_length": 128,
+            "qwen2.block_count": 1,
+            "qwen2.attention.head_count": 2,
+            "qwen2.attention.head_count_kv": 1,
+            "qwen2.attention.layer_norm_rms_epsilon": 1e-6,
+            "qwen2.rope.freq_base": 1000000.0,
+            "qwen2.context_length": 512,
+            "tokenizer.ggml.tokens": tokens,
+            "tokenizer.ggml.merges": merges,
+            "tokenizer.ggml.token_type": token_types,
+            "tokenizer.ggml.bos_token_id": 0,
+            "tokenizer.ggml.eos_token_id": 0,
+        },
+        tensors={
+            "blk.0.attn_q.weight": {"data": w_q4_src, "ggml_type": "Q4_0"},
+            "blk.0.ffn_gate.weight": {"data": w_q8_src, "ggml_type": "Q8_0"},
+            "output_norm.weight": {"data": norm_f32, "ggml_type": "F32"},
+            "blk.0.attn_q.bias": {"data": bias_f16, "ggml_type": "F16"},
+        },
+    )
+
+    with gguf_mod.GGUFFile(gguf_path) as gf:
+        assert gf.version == 3
+        cfg = gf.extract_model_config()
+        assert cfg["architecture"] == "qwen2"
+        assert cfg["hidden_size"] == K and cfg["intermediate_size"] == 128 and cfg["num_hidden_layers"] == 1
+        assert cfg["num_attention_heads"] == 2 and cfg["num_key_value_heads"] == 1 and cfg["head_dim"] == 32
+
+        torch.testing.assert_close(gf.load_tensor_f32("output_norm.weight"), torch.from_numpy(norm_f32))
+        torch.testing.assert_close(gf.load_tensor_f16("blk.0.attn_q.bias"), torch.from_numpy(bias_f16))
+        assert (gf.load_tensor_f32("blk.0.ffn_gate.weight").numpy() - w_q8_src).__abs__().max() < 1e-2
+
+        # Bit-exact repacking between GGUF Q4_0 loader and load_tensor_f32
+        deq_direct = gf.load_tensor_f32("blk.0.attn_q.weight").half().T.contiguous()
+        qw, sc = gf.load_linear_w4a16("blk.0.attn_q.weight", group_size=32)
+        deq_repacked = dequant_w4a16_reference(qw, sc, group_size=32)
+        torch.testing.assert_close(deq_repacked, deq_direct, rtol=0.0, atol=0.0)
+
+        tok = gguf_mod.SimpleBPETokenizer.from_gguf(gf)
+        encoded = tok.encode("Hello world", add_bos=True)
+        assert encoded[0] == 0
+        assert "Hello world" in tok.decode(encoded, skip_special_tokens=True)
+
+        # Execute repacked Q4_0 weights on Vulkan + CPU W4A16 handoff kernel
+        A = torch.randn((16, K), dtype=torch.float16) * 0.25
+        bias_t = gf.load_tensor_f16("blk.0.attn_q.bias")
+        ref = (A.float() @ deq_repacked.float() + bias_t.float()).half()
+        ex = compile_preemptive_tile_handoff(
+            make_w4a16_gemm_kernel(16, N, K, block_M=16, block_N=32, block_K=32, group_size=32, has_bias=True),
+            num_cpu_threads=2,
+        )
+        uma = ex.prepare_uma(A, qw, sc, bias_t)
+        res_vk = ex.run(*uma, use_uma=True, start_device="vulkan")
+        assert (res_vk.output.float() - ref.float()).abs().max().item() < 2e-2
 
 
 if __name__ == "__main__":

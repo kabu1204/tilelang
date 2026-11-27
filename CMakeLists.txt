@@ -389,6 +389,7 @@ file(GLOB TILE_LANG_SRCS
 list(APPEND TILE_LANG_SRCS
   src/runtime/error_helpers.cc
   src/runtime/handoff_monitor.cc
+  src/runtime/handoff_pipeline.cc
   src/runtime/handoff_pool.cc
 )
 # Backend-local CMake files own native source lists, stubs, include paths, and
