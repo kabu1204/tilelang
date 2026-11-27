@@ -19,6 +19,7 @@ from .llm_ops import (
     make_fused_res_rmsnorm_kernel,
     make_fused_swiglu_kernel,
     make_rmsnorm_kernel,
+    make_split_kv_decode_attention_kernels,
 )
 from .pipeline import (
     DevicePreference,
@@ -120,6 +121,7 @@ __all__ = [
     "make_fused_swiglu_kernel",
     "make_rmsnorm_kernel",
     "make_rope_kernel",
+    "make_split_kv_decode_attention_kernels",
     "make_vulkan_kloop_multicore_prim_func",
     "make_vulkan_kloop_offset_prim_func",
     "make_vulkan_offset_prim_func",

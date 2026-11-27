@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import struct
 from typing import Any
+import urllib.request
 
 import numpy as np
 
@@ -18,12 +19,32 @@ GGML_TYPE_F32 = 0
 GGML_TYPE_F16 = 1
 GGML_TYPE_Q4_0 = 2
 GGML_TYPE_Q8_0 = 8
+GGML_TYPE_Q6_K = 14
 
 _GGML_TYPE_NAME_TO_ID = {
     "F32": GGML_TYPE_F32,
     "F16": GGML_TYPE_F16,
     "Q4_0": GGML_TYPE_Q4_0,
     "Q8_0": GGML_TYPE_Q8_0,
+    "Q6_K": GGML_TYPE_Q6_K,
+}
+
+QWEN25_GGUF_PRESETS: dict[str, dict[str, Any]] = {
+    "0.5b": {
+        "repo": "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
+        "filename": "qwen2.5-0.5b-instruct-q4_0.gguf",
+        "min_bytes": 300_000_000,
+    },
+    "1.5b": {
+        "repo": "Qwen/Qwen2.5-1.5B-Instruct-GGUF",
+        "filename": "qwen2.5-1.5b-instruct-q4_0.gguf",
+        "min_bytes": 900_000_000,
+    },
+    "3b": {
+        "repo": "Qwen/Qwen2.5-3B-Instruct-GGUF",
+        "filename": "qwen2.5-3b-instruct-q4_0.gguf",
+        "min_bytes": 1_800_000_000,
+    },
 }
 
 _GGUF_TYPE_UINT8 = 0
@@ -75,7 +96,27 @@ def _tensor_nbytes(ggml_type: int, dims: Sequence[int]) -> int:
         if int(dims[0]) % 32 != 0:
             raise ValueError(f"Q8_0 innermost dimension must be divisible by 32, got {dims}")
         return (nelem // 32) * 34
+    if ggml_type == GGML_TYPE_Q6_K:
+        if int(dims[0]) % 256 != 0:
+            raise ValueError(f"Q6_K innermost dimension must be divisible by 256, got {dims}")
+        return (nelem // 256) * 210
     raise NotImplementedError(f"Unsupported ggml_type={ggml_type}")
+
+
+def _dequant_q6_k_blocks(raw: memoryview, n_blocks: int) -> np.ndarray:
+    """Dequantize ``n_blocks`` GGML ``Q6_K`` super-blocks (256 elems / 210 bytes each) into ``(n_blocks, 256)`` float32."""
+    blocks = np.frombuffer(raw, dtype=np.uint8).reshape(n_blocks, 210)
+    ql = blocks[:, 0:128].reshape(n_blocks, 2, 2, 32)
+    qh = blocks[:, 128:192].reshape(n_blocks, 2, 32)
+    sc = blocks[:, 192:208].view(np.int8).reshape(n_blocks, 2, 4, 2, 1).astype(np.float32)
+    d = blocks[:, 208:210].view(np.float16).astype(np.float32).reshape(n_blocks, 1)
+
+    q1 = ((ql[:, :, 0, :] & np.uint8(0x0F)) | (((qh >> np.uint8(0)) & np.uint8(0x03)) << np.uint8(4))).astype(np.int32) - 32
+    q2 = ((ql[:, :, 1, :] & np.uint8(0x0F)) | (((qh >> np.uint8(2)) & np.uint8(0x03)) << np.uint8(4))).astype(np.int32) - 32
+    q3 = ((ql[:, :, 0, :] >> np.uint8(4)) | (((qh >> np.uint8(4)) & np.uint8(0x03)) << np.uint8(4))).astype(np.int32) - 32
+    q4 = ((ql[:, :, 1, :] >> np.uint8(4)) | (((qh >> np.uint8(6)) & np.uint8(0x03)) << np.uint8(4))).astype(np.int32) - 32
+    qs = np.stack([q1, q2, q3, q4], axis=2).reshape(n_blocks, 2, 4, 2, 16).astype(np.float32)
+    return (qs * sc).reshape(n_blocks, 256) * d
 
 
 @dataclass(frozen=True)
@@ -250,6 +291,10 @@ class GGUFFile:
             unpacked = np.concatenate([low, high], axis=1).astype(np.float32)
             arr = (unpacked * scales).reshape(shape)
             return torch.from_numpy(np.ascontiguousarray(arr))
+        if info.ggml_type == GGML_TYPE_Q6_K:
+            n_blocks = info.nbytes // 210
+            arr = _dequant_q6_k_blocks(raw, n_blocks).reshape(shape)
+            return torch.from_numpy(np.ascontiguousarray(arr))
         raise NotImplementedError(f"Unsupported ggml_type={info.ggml_type} for {name}")
 
     def load_tensor_f16(self, name: str):
@@ -359,6 +404,11 @@ class GGUFFile:
                 high = (qs >> np.uint8(4)).astype(np.int32) - 8
                 unpacked = np.concatenate([low, high], axis=1).astype(np.float32)
                 out[i] = (unpacked * scales).reshape(H).astype(np.float16)
+        elif info.ggml_type == GGML_TYPE_Q6_K:
+            n_blocks = H // 256
+            for i, tid in enumerate(ids):
+                sl = raw_mv[tid * row_bytes : (tid + 1) * row_bytes]
+                out[i] = _dequant_q6_k_blocks(sl, n_blocks).reshape(H).astype(np.float16)
         else:
             raise NotImplementedError(f"Unsupported ggml_type={info.ggml_type} for {name}")
 
@@ -687,3 +737,60 @@ def write_synthetic_gguf(
             f.write(raw)
             written += len(raw)
     return out_path
+
+
+def default_qwen25_gguf_path(size: str = "0.5b") -> Path:
+    """Return the default HuggingFace cache path for a preset Qwen2.5-Instruct Q4_0 GGUF model."""
+    key = size.lower().strip()
+    if key not in QWEN25_GGUF_PRESETS:
+        raise ValueError(f"Unknown Qwen2.5 GGUF preset {size!r}; expected one of {sorted(QWEN25_GGUF_PRESETS)}")
+    preset = QWEN25_GGUF_PRESETS[key]
+    repo_dir = f"models--{preset['repo'].replace('/', '--')}"
+    return Path.home() / ".cache" / "huggingface" / "hub" / repo_dir / preset["filename"]
+
+
+def download_qwen25_gguf(size: str = "0.5b", dest_path: Path | None = None) -> Path:
+    """Download a preset Qwen2.5-Instruct Q4_0 GGUF model (0.5b / 1.5b / 3b) into the HF cache."""
+    key = size.lower().strip()
+    if key not in QWEN25_GGUF_PRESETS:
+        raise ValueError(f"Unknown Qwen2.5 GGUF preset {size!r}; expected one of {sorted(QWEN25_GGUF_PRESETS)}")
+    preset = QWEN25_GGUF_PRESETS[key]
+    target = Path(dest_path) if dest_path is not None else default_qwen25_gguf_path(key)
+    if target.exists() and target.stat().st_size > int(preset["min_bytes"]):
+        return target
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_suffix(".gguf.part")
+    repo = preset["repo"]
+    filename = preset["filename"]
+    urls = (
+        f"https://huggingface.co/{repo}/resolve/main/{filename}",
+        f"https://hf-mirror.com/{repo}/resolve/main/{filename}",
+    )
+    last_err: Exception | None = None
+    for url in urls:
+        try:
+            print(f"Downloading {filename} from {url} ...")
+            req = urllib.request.Request(url, headers={"User-Agent": "tilelang-handoff/1.0"})
+            with urllib.request.urlopen(req, timeout=60) as resp, open(tmp_path, "wb") as out_f:
+                total = int(resp.headers.get("Content-Length") or 0)
+                downloaded = 0
+                next_report = 50 * 1024 * 1024
+                while True:
+                    chunk = resp.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    out_f.write(chunk)
+                    downloaded += len(chunk)
+                    if downloaded >= next_report:
+                        pct = f" ({100.0 * downloaded / total:.1f}%)" if total > 0 else ""
+                        print(f"  downloaded {downloaded / (1024 * 1024):.1f} MB{pct}")
+                        next_report += 50 * 1024 * 1024
+            tmp_path.replace(target)
+            print(f"Saved GGUF model to {target} ({target.stat().st_size / (1024 * 1024):.1f} MB)")
+            return target
+        except Exception as exc:
+            last_err = exc
+            if tmp_path.exists():
+                tmp_path.unlink()
+    raise RuntimeError(f"Failed to download {filename} from all mirrors: {last_err}") from last_err

@@ -1272,6 +1272,121 @@ class HandoffPipeline:
             raise KeyError(f"Unknown or unprepared staging tensor slot {name!r}")
         return self._cpu_slots[name]
 
+    def calibrate_batch_scales(
+        self,
+        *,
+        warmup: int = 1,
+        runs: int = 2,
+        num_cpu_threads: int | None = None,
+        scalars: dict[str, Any] | None = None,
+    ) -> tuple[float, float]:
+        """Calibrate pipeline-level ``vk_batch_scale`` and ``cpu_batch_scale`` over persistent UMA ops."""
+        self.reset_batch_scales()
+        if not (self.use_uma and len(self._ops) >= 2 and all(op.executor.vulkan_device.exist for op in self._ops)):
+            return self._vk_batch_scale, self._cpu_batch_scale
+
+        if not self._uma_prepared:
+            self.prepare_uma()
+        cached_args = self._prepared_uma_args
+
+        models: dict[str, HandoffCostModel] = {}
+        seen_executors: dict[int, HandoffCostModel] = {}
+        for idx, op in enumerate(self._ops):
+            eid = id(op.executor)
+            if eid in seen_executors:
+                models[op.name] = seen_executors[eid]
+                continue
+            eff_threads = op.executor._resolve_active_threads(num_cpu_threads)
+            model = op.executor.get_cost_model("uma", eff_threads)
+            if model is None:
+                call_args = cached_args[idx]
+                if scalars:
+                    scalar_overrides = self._resolve_op_scalar_overrides(op, scalars, None)
+                    if scalar_overrides:
+                        call_args = list(call_args)
+                        for s_idx, s_val in scalar_overrides.items():
+                            call_args[s_idx] = s_val
+                model = op.executor.calibrate(
+                    *call_args,
+                    use_uma=True,
+                    warmup=warmup,
+                    runs=runs,
+                    num_cpu_threads=num_cpu_threads,
+                )
+            models[op.name] = model
+            seen_executors[eid] = model
+
+        raw_sum_vk = sum(models[op.name].vk_full_ms for op in self._ops)
+        raw_fixed_vk = max((models[op.name].vk_fixed_ms for op in self._ops), default=0.0)
+        raw_sum_cpu = sum(models[op.name].cpu_base_ms for op in self._ops)
+        n_warm = 1 if warmup > 0 else 0
+        n_runs = max(1, min(3, int(runs)))
+        bench_fn = _resolve_native_benchmark_fn()
+        if self._can_use_native_runner(None, None) and bench_fn is not None:
+            pid = self._ensure_native_pipeline(num_cpu_threads, scalars=scalars)
+            bres = bench_fn(
+                pid,
+                {
+                    "scalars": dict(scalars) if scalars else None,
+                    "num_cpu_threads": int(num_cpu_threads) if num_cpu_threads is not None else 0,
+                    "warmup": n_warm,
+                    "runs": n_runs,
+                },
+            )
+            vk_batch_ms = float(bres["vk_batch_ms"])
+            cpu_batch_ms = float(bres["cpu_batch_ms"])
+        else:
+            import statistics as _stats
+
+            resolved_args: list[tuple[PipelineOpSpec, list[Any]]] = []
+            for idx, op in enumerate(self._ops):
+                call_args = cached_args[idx]
+                if scalars:
+                    scalar_overrides = self._resolve_op_scalar_overrides(op, scalars, None)
+                    if scalar_overrides:
+                        call_args = list(call_args)
+                        for s_idx, s_val in scalar_overrides.items():
+                            call_args[s_idx] = s_val
+                resolved_args.append((op, call_args))
+
+            def _run_py_vk() -> float:
+                t0 = time.perf_counter()
+                n_ops = len(resolved_args)
+                for i, (op, cargs) in enumerate(resolved_args):
+                    op.executor.run(
+                        *cargs,
+                        use_uma=True,
+                        start_device="vulkan",
+                        defer_sync=(i < n_ops - 1),
+                        update_gpu_ema=False,
+                    )
+                return (time.perf_counter() - t0) * 1000.0
+
+            def _run_py_cpu() -> float:
+                t0 = time.perf_counter()
+                for op, cargs in resolved_args:
+                    op.executor.run(
+                        *cargs,
+                        use_uma=True,
+                        tile_split=op.executor.grid_info.total_tiles,
+                        num_cpu_threads=num_cpu_threads,
+                        update_gpu_ema=False,
+                    )
+                return (time.perf_counter() - t0) * 1000.0
+
+            for _ in range(n_warm):
+                _run_py_vk()
+            vk_batch_ms = _stats.median(_run_py_vk() for _ in range(n_runs))
+            for _ in range(n_warm):
+                _run_py_cpu()
+            cpu_batch_ms = _stats.median(_run_py_cpu() for _ in range(n_runs))
+
+        if raw_sum_vk > 0.1 and vk_batch_ms > 0.05:
+            self._vk_batch_scale = max(0.1, min(4.0, max(0.05, vk_batch_ms - raw_fixed_vk) / raw_sum_vk))
+        if raw_sum_cpu > 0.1 and cpu_batch_ms > 0.05:
+            self._cpu_batch_scale = max(0.1, min(4.0, cpu_batch_ms / raw_sum_cpu))
+        return self._vk_batch_scale, self._cpu_batch_scale
+
     def calibrate(
         self,
         *,
@@ -1318,76 +1433,13 @@ class HandoffPipeline:
             if unique_executors:
                 seen_executors[eid] = model
 
-        if calibrate_batch_scales and self.use_uma and len(self._ops) >= 2 and all(op.executor.vulkan_device.exist for op in self._ops):
-            raw_sum_vk = sum(models[op.name].vk_full_ms for op in self._ops)
-            raw_fixed_vk = max((models[op.name].vk_fixed_ms for op in self._ops), default=0.0)
-            raw_sum_cpu = sum(models[op.name].cpu_base_ms for op in self._ops)
-            n_warm = 1 if warmup > 0 else 0
-            n_runs = max(1, min(3, int(runs)))
-            bench_fn = _resolve_native_benchmark_fn()
-            if self._can_use_native_runner(None, None) and bench_fn is not None:
-                pid = self._ensure_native_pipeline(num_cpu_threads, scalars=scalars)
-                bres = bench_fn(
-                    pid,
-                    {
-                        "scalars": dict(scalars) if scalars else None,
-                        "num_cpu_threads": int(num_cpu_threads) if num_cpu_threads is not None else 0,
-                        "warmup": n_warm,
-                        "runs": n_runs,
-                    },
-                )
-                vk_batch_ms = float(bres["vk_batch_ms"])
-                cpu_batch_ms = float(bres["cpu_batch_ms"])
-            else:
-                import statistics as _stats
-
-                resolved_args: list[tuple[PipelineOpSpec, list[Any]]] = []
-                for idx, op in enumerate(self._ops):
-                    call_args = cached_args[idx]
-                    if scalars:
-                        scalar_overrides = self._resolve_op_scalar_overrides(op, scalars, None)
-                        if scalar_overrides:
-                            call_args = list(call_args)
-                            for s_idx, s_val in scalar_overrides.items():
-                                call_args[s_idx] = s_val
-                    resolved_args.append((op, call_args))
-
-                def _run_py_vk() -> float:
-                    t0 = time.perf_counter()
-                    n_ops = len(resolved_args)
-                    for i, (op, cargs) in enumerate(resolved_args):
-                        op.executor.run(
-                            *cargs,
-                            use_uma=True,
-                            start_device="vulkan",
-                            defer_sync=(i < n_ops - 1),
-                            update_gpu_ema=False,
-                        )
-                    return (time.perf_counter() - t0) * 1000.0
-
-                def _run_py_cpu() -> float:
-                    t0 = time.perf_counter()
-                    for op, cargs in resolved_args:
-                        op.executor.run(
-                            *cargs,
-                            use_uma=True,
-                            tile_split=op.executor.grid_info.total_tiles,
-                            num_cpu_threads=num_cpu_threads,
-                            update_gpu_ema=False,
-                        )
-                    return (time.perf_counter() - t0) * 1000.0
-
-                for _ in range(n_warm):
-                    _run_py_vk()
-                vk_batch_ms = _stats.median(_run_py_vk() for _ in range(n_runs))
-                for _ in range(n_warm):
-                    _run_py_cpu()
-                cpu_batch_ms = _stats.median(_run_py_cpu() for _ in range(n_runs))
-
-            if raw_sum_vk > 0.1 and vk_batch_ms > 0.05:
-                self._vk_batch_scale = max(0.1, min(4.0, max(0.05, vk_batch_ms - raw_fixed_vk) / raw_sum_vk))
-            if raw_sum_cpu > 0.1 and cpu_batch_ms > 0.05:
-                self._cpu_batch_scale = max(0.1, min(4.0, cpu_batch_ms / raw_sum_cpu))
+        if calibrate_batch_scales:
+            self.calibrate_batch_scales(
+                warmup=warmup,
+                runs=runs,
+                num_cpu_threads=num_cpu_threads,
+                scalars=scalars,
+            )
 
         return models
 

@@ -43,6 +43,7 @@ from tilelang.handoff import (
     make_fused_swiglu_kernel,
     make_rmsnorm_kernel,
     make_rope_kernel,
+    make_split_kv_decode_attention_kernels,
     make_vulkan_kloop_multicore_prim_func,
     make_vulkan_kloop_offset_prim_func,
     make_vulkan_offset_prim_func,
@@ -3472,6 +3473,393 @@ def test_real_gpu_interference_closed_loop_fallback():
         torch.testing.assert_close(r_rec.outputs["y15"].float(), ref_y.float(), rtol=2e-2, atol=2e-2)
 
     pipe.close()
+
+
+def _load_bench_handoff_module(filename: str, mod_name: str):
+    bench_dir = Path(__file__).resolve().parents[3] / "benchmark" / "handoff"
+    mod_path = bench_dir / filename
+    spec = importlib.util.spec_from_file_location(mod_name, str(mod_path))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    import sys
+
+    sys.modules[mod_name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.modules.pop(mod_name, None)
+    return mod
+
+
+@tilelang.testing.requires_vulkan
+def test_gemv_loop_interchange_large_n_schedule_and_parity():
+    torch.manual_seed(0)
+    # 1. Large-N schedule auto-selects (block_N=128, k_threads=2) -> total_tiles=256, num_k_steps=2.
+    N_lg, K_lg, group_size = 32768, 128, 32
+    A_lg = (torch.randn((1, K_lg), dtype=torch.float32) * 0.1).half()
+    W_lg = (torch.randn((K_lg, N_lg), dtype=torch.float32) * 0.2).half()
+    bias_lg = (torch.randn((N_lg,), dtype=torch.float32) * 0.05).half()
+
+    qw8, sc8 = pack_w8a16_weights(W_lg, group_size=group_size)
+    ref8 = A_lg.float() @ dequant_w8a16_reference(qw8, sc8, group_size).float()
+    ex8 = compile_preemptive_tile_handoff(
+        make_w8a16_gemv_kernel(N_lg, K_lg, group_size=group_size, out_dtype="float32", has_bias=False),
+        enable_kloop_handoff=True,
+        num_cpu_threads=4,
+    )
+    assert ex8.grid_info.total_tiles == N_lg // 128
+    assert ex8.reduction_info is not None and ex8.reduction_info.num_k_steps == 2
+    uma8 = ex8.prepare_uma(A_lg, qw8, sc8)
+    for kw in (
+        {"tile_split": ex8.grid_info.total_tiles},
+        {"start_device": "vulkan"},
+        {"tile_split": ex8.grid_info.total_tiles // 2},
+        {"tile_split": 1, "k_split": 1},
+    ):
+        r8 = ex8.run(*uma8, use_uma=True, **kw)
+        assert r8.output.dtype == torch.float32
+        assert (r8.output - ref8).abs().max().item() < 2e-2
+
+    qw4, sc4 = pack_w4a16_weights(W_lg, group_size=group_size)
+    ref4 = (A_lg.float() @ dequant_w4a16_reference(qw4, sc4, group_size).float() + bias_lg.float()).half()
+    ex4 = compile_preemptive_tile_handoff(
+        make_w4a16_gemv_kernel(N_lg, K_lg, group_size=group_size, out_dtype="float16", has_bias=True),
+        enable_kloop_handoff=True,
+        num_cpu_threads=4,
+    )
+    assert ex4.grid_info.total_tiles == N_lg // 128
+    uma4 = ex4.prepare_uma(A_lg, qw4, sc4, bias_lg)
+    for kw in (
+        {"tile_split": ex4.grid_info.total_tiles},
+        {"start_device": "vulkan"},
+        {"tile_split": ex4.grid_info.total_tiles // 2},
+        {"tile_split": 1, "k_split": 1},
+    ):
+        r4 = ex4.run(*uma4, use_uma=True, **kw)
+        assert r4.output.dtype == torch.float16
+        assert (r4.output.float() - ref4.float()).abs().max().item() < 2e-2
+
+    # 2. Cover resolved_kt == 1 paths with has_bias={True, False} for both W8A16 and W4A16.
+    N_sm, K_sm = 64, 64
+    A_sm = (torch.randn((1, K_sm), dtype=torch.float32) * 0.1).half()
+    W_sm = (torch.randn((K_sm, N_sm), dtype=torch.float32) * 0.2).half()
+    bias_sm = (torch.randn((N_sm,), dtype=torch.float32) * 0.05).half()
+    qw8_s, sc8_s = pack_w8a16_weights(W_sm, group_size=group_size)
+    qw4_s, sc4_s = pack_w4a16_weights(W_sm, group_size=group_size)
+    ref8_b = (A_sm.float() @ dequant_w8a16_reference(qw8_s, sc8_s, group_size).float() + bias_sm.float()).float()
+    ref4_nb = (A_sm.float() @ dequant_w4a16_reference(qw4_s, sc4_s, group_size).float()).half()
+
+    ex8_kt1 = compile_preemptive_tile_handoff(
+        make_w8a16_gemv_kernel(N_sm, K_sm, block_N=32, k_threads=1, group_size=group_size, out_dtype="float32", has_bias=True),
+        enable_kloop_handoff=True,
+        num_cpu_threads=2,
+    )
+    uma8_s = ex8_kt1.prepare_uma(A_sm, qw8_s, sc8_s, bias_sm)
+    for kw in ({"tile_split": 2}, {"start_device": "vulkan"}, {"tile_split": 0, "k_split": 1}):
+        assert (ex8_kt1.run(*uma8_s, use_uma=True, **kw).output - ref8_b).abs().max().item() < 2e-2
+
+    ex4_kt1 = compile_preemptive_tile_handoff(
+        make_w4a16_gemv_kernel(N_sm, K_sm, block_N=32, k_threads=1, group_size=group_size, out_dtype="float16", has_bias=False),
+        enable_kloop_handoff=True,
+        num_cpu_threads=2,
+    )
+    uma4_s = ex4_kt1.prepare_uma(A_sm, qw4_s, sc4_s)
+    for kw in ({"tile_split": 2}, {"start_device": "vulkan"}, {"tile_split": 0, "k_split": 1}):
+        assert (ex4_kt1.run(*uma4_s, use_uma=True, **kw).output.float() - ref4_nb.float()).abs().max().item() < 2e-2
+
+
+@tilelang.testing.requires_vulkan
+def test_split_kv_decode_attention_cpu_vulkan_and_handoff():
+    torch.manual_seed(0)
+    B, MaxSkv = 1, 256
+    for Hq, Hkv, D, num_splits in [(8, 2, 64, 4), (12, 2, 128, 8)]:
+        Q = torch.randn((B, Hq, 1, D), dtype=torch.float16) * 0.25
+        Kc = torch.randn((B, Hkv, MaxSkv, D), dtype=torch.float16) * 0.25
+        Vc = torch.randn((B, Hkv, MaxSkv, D), dtype=torch.float16) * 0.25
+        s1_fn, s2_fn = make_split_kv_decode_attention_kernels(B, Hq, Hkv, MaxSkv, D, num_splits=num_splits, block_N=64, dtype="float16")
+        ex_s1 = compile_preemptive_tile_handoff(s1_fn, enable_kloop_handoff=False, num_cpu_threads=4)
+        ex_s2 = compile_preemptive_tile_handoff(s2_fn, enable_kloop_handoff=False, num_cpu_threads=2)
+
+        po = torch.zeros((B, Hq, num_splits, D), dtype=torch.float32)
+        pl = torch.zeros((B, Hq, num_splits), dtype=torch.float32)
+        u1 = ex_s1.prepare_uma(Q, Kc, Vc, po, pl, 1)
+        u2 = ex_s2.prepare_uma(ex_s1._uma_pairs[3], ex_s1._uma_pairs[4])
+
+        for kv_len in (1, 65, 192, 256):
+            Kg = Kc[:, :, :kv_len, :].repeat_interleave(Hq // Hkv, dim=1)
+            Vg = Vc[:, :, :kv_len, :].repeat_interleave(Hq // Hkv, dim=1)
+            scores = torch.einsum("bhqd,bhkd->bhqk", Q.float(), Kg.float()) / math.sqrt(D)
+            ref = torch.einsum("bhqk,bhkd->bhqd", torch.softmax(scores, dim=-1), Vg.float()).half()
+
+            a1 = [*u1[:-1], kv_len]
+            for s1_kw, s2_kw in (
+                ({"tile_split": ex_s1.grid_info.total_tiles}, {"tile_split": ex_s2.grid_info.total_tiles}),
+                ({"start_device": "vulkan"}, {"start_device": "vulkan"}),
+                ({"tile_split": ex_s1.grid_info.total_tiles // 2}, {"tile_split": ex_s2.grid_info.total_tiles // 2}),
+            ):
+                ex_s1.run(*a1, use_uma=True, **s1_kw)
+                out = ex_s2.run(*u2, use_uma=True, **s2_kw).output
+                assert (out.float() - ref.float()).abs().max().item() < 2e-2
+
+
+@tilelang.testing.requires_vulkan
+def test_multislot_kv_cache_zero_cross_request_contamination():
+    torch.manual_seed(0)
+    B, Hq, Hkv, D, MaxSkv, num_slots, num_splits = 1, 4, 2, 64, 256, 3, 4
+    cos_t, sin_t = precompute_rope_tables(MaxSkv, D)
+
+    ex_qrk = compile_preemptive_tile_handoff(
+        make_fused_qkv_rope_kv_append_kernel(B, Hq, Hkv, 1, MaxSkv, D, num_kv_slots=num_slots),
+        num_cpu_threads=2,
+    )
+    ex_att_single = compile_preemptive_tile_handoff(
+        make_decode_kv_attention_kernel(B, Hq, Hkv, 1, MaxSkv, D, block_M=1, block_N=64, num_kv_slots=num_slots),
+        enable_kloop_handoff="auto",
+        num_cpu_threads=2,
+    )
+    s1_fn, s2_fn = make_split_kv_decode_attention_kernels(B, Hq, Hkv, MaxSkv, D, num_splits=num_splits, block_N=64, num_kv_slots=num_slots)
+    ex_s1 = compile_preemptive_tile_handoff(s1_fn, enable_kloop_handoff=False, num_cpu_threads=4)
+    ex_s2 = compile_preemptive_tile_handoff(s2_fn, enable_kloop_handoff=False, num_cpu_threads=2)
+
+    pool = alloc_shared_uma_slots(
+        {
+            "cos": cos_t,
+            "sin": sin_t,
+            "k_cache": torch.zeros((num_slots, Hkv, MaxSkv, D), dtype=torch.float16),
+            "v_cache": torch.zeros((num_slots, Hkv, MaxSkv, D), dtype=torch.float16),
+        }
+    )
+
+    rt = HandoffRuntime(batch_vulkan_ops=True, sticky_on_deadline=True, min_sticky_ops=1)
+    pipe_single = HandoffPipeline(rt, use_uma=True, use_native_runner=True)
+    pipe_single.add_op("qrk", ex_qrk, ["qkv_in", "cos", "sin"], ["q_rot", "k_cache", "v_cache"], scalars={"pos_offset": 0, "kv_slot": 0})
+    pipe_single.add_op("att", ex_att_single, ["q_rot", "k_cache", "v_cache"], ["att_out"], scalars={"kv_len": 1, "kv_slot": 0})
+    pipe_single.prepare_uma(shared_slots=pool, ignore_unused_shared=True)
+
+    pipe_split = HandoffPipeline(rt, use_uma=True, use_native_runner=True)
+    pipe_split.add_op("qrk", ex_qrk, ["qkv_in", "cos", "sin"], ["q_rot", "k_cache", "v_cache"], scalars={"pos_offset": 0, "kv_slot": 0})
+    pipe_split.add_op("att_s1", ex_s1, ["q_rot", "k_cache", "v_cache"], ["po", "pl"], scalars={"kv_len": 1, "kv_slot": 0})
+    pipe_split.add_op("att_s2", ex_s2, ["po", "pl"], ["att_out"])
+    pipe_split.prepare_uma(shared_slots=pool, ignore_unused_shared=True)
+
+    slot_lengths = {0: 4, 1: 6, 2: 2}
+    qkv_seq = {
+        slot: [torch.randn((1, (Hq + 2 * Hkv) * D), dtype=torch.float16) * 0.25 for _ in range(n)] for slot, n in slot_lengths.items()
+    }
+    interleaved_events = [
+        (0, 0),
+        (1, 0),
+        (0, 1),
+        (2, 0),
+        (1, 1),
+        (1, 2),
+        (0, 2),
+        (1, 3),
+        (2, 1),
+        (0, 3),
+        (1, 4),
+        (1, 5),
+    ]
+
+    # Build independent per-slot PyTorch references.
+    ref_k = {s: torch.zeros((1, Hkv, MaxSkv, D), dtype=torch.float16) for s in slot_lengths}
+    ref_v = {s: torch.zeros((1, Hkv, MaxSkv, D), dtype=torch.float16) for s in slot_lengths}
+    ref_outs: dict[tuple[int, int], torch.Tensor] = {}
+    for slot, pos in interleaved_events:
+        qkv = qkv_seq[slot][pos]
+        q_raw = qkv[:, : Hq * D].view(1, 1, Hq, D).transpose(1, 2).contiguous()
+        k_raw = qkv[:, Hq * D : (Hq + Hkv) * D].view(1, 1, Hkv, D).transpose(1, 2).contiguous()
+        v_raw = qkv[:, (Hq + Hkv) * D :].view(1, 1, Hkv, D).transpose(1, 2).contiguous()
+        q_rot = apply_rope_reference(q_raw, cos_t, sin_t, pos_offset=pos)
+        k_rot = apply_rope_reference(k_raw, cos_t, sin_t, pos_offset=pos)
+        ref_k[slot][:, :, pos : pos + 1, :] = k_rot
+        ref_v[slot][:, :, pos : pos + 1, :] = v_raw
+        kg = ref_k[slot][:, :, : pos + 1, :].repeat_interleave(Hq // Hkv, dim=1)
+        vg = ref_v[slot][:, :, : pos + 1, :].repeat_interleave(Hq // Hkv, dim=1)
+        sc = torch.einsum("bhqd,bhkd->bhqk", q_rot.float(), kg.float()) / math.sqrt(D)
+        ref_outs[(slot, pos)] = torch.einsum("bhqk,bhkd->bhqd", torch.softmax(sc, dim=-1), vg.float()).half()
+
+    for pipe in (pipe_single, pipe_split):
+        for mode in ("cpu", "vulkan"):
+            rt.reset()
+            pool["k_cache"].cpu_tensor.zero_()
+            pool["v_cache"].cpu_tensor.zero_()
+            ov = (
+                {op.name: {"tile_split": op.executor.grid_info.total_tiles} for op in pipe._ops}
+                if mode == "cpu"
+                else {op.name: {"start_device": "vulkan", "defer_vulkan_sync": i < len(pipe._ops) - 1} for i, op in enumerate(pipe._ops)}
+            )
+            for slot, pos in interleaved_events:
+                res = pipe.run(
+                    {"qkv_in": qkv_seq[slot][pos]},
+                    outputs=["att_out"],
+                    scalars={"pos_offset": pos, "kv_len": pos + 1, "kv_slot": slot},
+                    op_overrides=ov,
+                    return_op_records=False,
+                )
+                assert (res.outputs["att_out"].float() - ref_outs[(slot, pos)].float()).abs().max().item() < 2e-2
+
+    pipe_single.close()
+    pipe_split.close()
+
+
+@tilelang.testing.requires_vulkan
+@pytest.mark.parametrize("lm_head_quant", ["w8a16", "w4a16"])
+def test_unified_pipeline_with_lm_head_and_recalibrate_batch_scales(lm_head_quant: str):
+    qwen2_mod = _load_bench_handoff_module("qwen2_runner.py", "tl_test_qwen2_runner")
+    step9_mod = _load_bench_handoff_module("bench_step9_w4a16_llm_and_cpp_pipeline.py", "tl_test_step9_ref")
+    torch.manual_seed(0)
+
+    num_layers, H, I, Hq, Hkv, D, V, MaxSkv = 2, 256, 512, 4, 2, 64, 256, 128
+    weights, ref_layers = qwen2_mod.generate_synthetic_qwen2_weights(
+        num_layers,
+        hidden_size=H,
+        intermediate_size=I,
+        num_heads=Hq,
+        num_kv_heads=Hkv,
+        head_dim=D,
+        vocab_size=V,
+        lm_head_quant=lm_head_quant,
+        include_lm_head=True,
+        include_fp_ref=True,
+    )
+    runner = qwen2_mod.UnifiedHandoffQwen2Runner(
+        num_layers=num_layers,
+        hidden_size=H,
+        intermediate_size=I,
+        num_heads=Hq,
+        num_kv_heads=Hkv,
+        head_dim=D,
+        vocab_size=V,
+        max_seq_len=MaxSkv,
+        lm_head_quant=lm_head_quant,
+        use_split_kv=True,
+        split_kv_splits=4,
+    )
+    pool = runner.alloc_shared_pool(weights)
+    rt = HandoffRuntime(
+        policy=AdaptiveHandoffPolicy(mode="slowdown", min_cpu_ms_for_handoff=0.15),
+        batch_vulkan_ops=True,
+        enable_batch_gpu_ema=False,
+        sticky_on_deadline=True,
+        min_sticky_ops=1,
+    )
+    pipe_dec = runner.build_pipeline(rt, seq_len=1, is_decode=True, include_lm_head=True, use_native_runner=True)
+    assert pipe_dec._ops[-1].name == "lm_head"
+    pipe_dec.prepare_uma(shared_slots=pool, ignore_unused_shared=True)
+    pipe_dec.calibrate(warmup=1, runs=1, scalars={"pos_offset": 0, "kv_len": 8}, unique_executors=True)
+    vk_s, cpu_s = pipe_dec.calibrate_batch_scales(warmup=1, runs=2, scalars={"pos_offset": 31, "kv_len": 32})
+    assert 0.1 <= vk_s <= 4.0 and 0.1 <= cpu_s <= 4.0
+
+    x0 = torch.randn((1, H), dtype=torch.float16) * 0.25
+    x1 = torch.randn((1, H), dtype=torch.float16) * 0.25
+    k_ref = [torch.zeros((1, Hkv, MaxSkv, D), dtype=torch.float16) for _ in range(num_layers)]
+    v_ref = [torch.zeros((1, Hkv, MaxSkv, D), dtype=torch.float16) for _ in range(num_layers)]
+    lm_w = ref_layers[-1]["lm_head_w"].float()
+    h0 = step9_mod._pytorch_qwen2_reference(
+        x0,
+        ref_layers,
+        runner.cos_t,
+        runner.sin_t,
+        k_ref,
+        v_ref,
+        num_layers=num_layers,
+        num_heads=Hq,
+        num_kv_heads=Hkv,
+        head_dim=D,
+        pos_offset=0,
+    )
+    l0_ref = h0.float() @ lm_w
+    h1 = step9_mod._pytorch_qwen2_reference(
+        x1,
+        ref_layers,
+        runner.cos_t,
+        runner.sin_t,
+        k_ref,
+        v_ref,
+        num_layers=num_layers,
+        num_heads=Hq,
+        num_kv_heads=Hkv,
+        head_dim=D,
+        pos_offset=1,
+    )
+    l1_ref = h1.float() @ lm_w
+
+    for mode in ("cpu", "vulkan"):
+        rt.reset()
+        runner.zero_kv_caches(pool, num_layers)
+        r0 = runner.run_decode_step(pipe_dec, x0, pos=0, mode=mode)
+        l0_got = r0.outputs["logits"].clone()
+        r1 = runner.run_decode_step(pipe_dec, x1, pos=1, mode=mode)
+        l1_got = r1.outputs["logits"].clone()
+        assert r0.num_gpu_degradations == 0 and r1.num_gpu_degradations == 0
+        for got, ref in ((l0_got, l0_ref), (l1_got, l1_ref)):
+            assert (got.float() - ref).abs().max().item() < 5e-2
+            assert step9_mod._cosine_similarity(got, ref) > 0.999
+
+    pipe_dec.close()
+
+
+def test_gguf_loader_q6_k_dequantization(tmp_path: Path):
+    import struct
+
+    gguf_mod = _load_bench_handoff_module("gguf_loader.py", "tl_test_gguf_q6k_loader")
+    assert gguf_mod._tensor_nbytes(gguf_mod.GGML_TYPE_Q6_K, (256, 2)) == 420
+
+    rng = np.random.RandomState(42)
+    n_rows, K = 2, 256
+    blocks_bytes = bytearray()
+    ref_rows = np.zeros((n_rows, K), dtype=np.float32)
+
+    for r in range(n_rows):
+        ql = rng.randint(0, 256, size=128, dtype=np.uint8)
+        qh = rng.randint(0, 256, size=64, dtype=np.uint8)
+        scales = rng.randint(-120, 121, size=16, dtype=np.int8)
+        d_f16 = np.float16(0.03125 * (r + 1))
+        d_val = float(np.float32(d_f16))
+
+        blocks_bytes += ql.tobytes()
+        blocks_bytes += qh.tobytes()
+        blocks_bytes += scales.tobytes()
+        blocks_bytes += d_f16.tobytes()
+
+        # Scalar GGML dequantize_row_q6_K reference.
+        for half in range(2):
+            n_base = half * 128
+            ql_h = ql[half * 64 : (half + 1) * 64]
+            qh_h = qh[half * 32 : (half + 1) * 32]
+            sc_h = scales[half * 8 : (half + 1) * 8]
+            for l_idx in range(32):
+                is_idx = l_idx // 16
+                q1 = int((ql_h[l_idx] & 0xF) | (((qh_h[l_idx] >> 0) & 3) << 4)) - 32
+                q2 = int((ql_h[l_idx + 32] & 0xF) | (((qh_h[l_idx] >> 2) & 3) << 4)) - 32
+                q3 = int((ql_h[l_idx] >> 4) | (((qh_h[l_idx] >> 4) & 3) << 4)) - 32
+                q4 = int((ql_h[l_idx + 32] >> 4) | (((qh_h[l_idx] >> 6) & 3) << 4)) - 32
+                ref_rows[r, n_base + l_idx + 0] = d_val * float(sc_h[is_idx + 0]) * float(q1)
+                ref_rows[r, n_base + l_idx + 32] = d_val * float(sc_h[is_idx + 2]) * float(q2)
+                ref_rows[r, n_base + l_idx + 64] = d_val * float(sc_h[is_idx + 4]) * float(q3)
+                ref_rows[r, n_base + l_idx + 96] = d_val * float(sc_h[is_idx + 6]) * float(q4)
+
+    gguf_path = tmp_path / "test_q6k.gguf"
+    align = 32
+    header = bytearray()
+    header += struct.pack("<IIQQ", gguf_mod.GGUF_MAGIC, 3, 1, 1)
+    header += gguf_mod._pack_gguf_str("general.alignment")
+    header += struct.pack("<II", gguf_mod._GGUF_TYPE_INT32, align)
+    header += gguf_mod._pack_gguf_str("token_embd.weight")
+    header += struct.pack("<IQQIQ", 2, K, n_rows, gguf_mod.GGML_TYPE_Q6_K, 0)
+    pad = gguf_mod._align_up(len(header), align) - len(header)
+    with open(gguf_path, "wb") as f:
+        f.write(header)
+        if pad:
+            f.write(b"\x00" * pad)
+        f.write(blocks_bytes)
+
+    with gguf_mod.GGUFFile(gguf_path) as gf:
+        got_f32 = gf.load_tensor_f32("token_embd.weight").numpy()
+        np.testing.assert_allclose(got_f32, ref_rows, atol=1e-6, rtol=1e-6)
+        got_emb = gf.lookup_embedding_f16([1, 0], "token_embd.weight").numpy()
+        np.testing.assert_allclose(got_emb, ref_rows[[1, 0]].astype(np.float16), atol=2e-3, rtol=2e-3)
 
 
 if __name__ == "__main__":
