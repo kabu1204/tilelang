@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import math
 from typing import Any
@@ -146,6 +146,24 @@ def uma_from_cpu_tensor(tensor: Any, device_id: int = 0) -> UMABufferPair:
     if tensor.numel() > 0:
         pair.cpu_tensor.copy_(tensor)
     return pair
+
+
+def alloc_shared_uma_slots(
+    tensors: Mapping[str, Any],
+    *,
+    device_id: int = 0,
+) -> dict[str, UMABufferPair]:
+    """Allocate or reuse persistent UMA slots from a mapping of tensors or ``UMABufferPair``s."""
+    dev_id = int(device_id)
+    slots: dict[str, UMABufferPair] = {}
+    for name, val in tensors.items():
+        if isinstance(val, UMABufferPair):
+            if val.device_id != dev_id:
+                raise ValueError(f"UMABufferPair {name!r} targets vulkan:{val.device_id}, expected vulkan:{dev_id}")
+            slots[name] = val
+        else:
+            slots[name] = uma_from_cpu_tensor(val, device_id=dev_id)
+    return slots
 
 
 def sync_vulkan_uma(device_id: int = 0) -> None:

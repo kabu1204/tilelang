@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 import math
@@ -187,6 +187,7 @@ class HandoffRuntime:
         recovery_confirm_probes: int = 1,
         ema_alpha: float = 0.35,
         gpu_degraded_threshold: float = 2.5,
+        min_gpu_ema_vk_ms: float = 2.0,
         batch_vulkan_ops: bool = True,
         sticky_on_deadline: bool = False,
         sticky_enter_slow_ops: int | None = None,
@@ -213,6 +214,8 @@ class HandoffRuntime:
             raise ValueError(f"ema_alpha must be in (0, 1], got {ema_alpha}")
         if gpu_degraded_threshold < 1.0:
             raise ValueError(f"gpu_degraded_threshold must be >= 1.0, got {gpu_degraded_threshold}")
+        if min_gpu_ema_vk_ms < 0.0:
+            raise ValueError(f"min_gpu_ema_vk_ms must be >= 0, got {min_gpu_ema_vk_ms}")
         if sticky_enter_slow_ops is not None and sticky_enter_slow_ops < 1:
             raise ValueError(f"sticky_enter_slow_ops must be >= 1 or None, got {sticky_enter_slow_ops}")
 
@@ -227,6 +230,7 @@ class HandoffRuntime:
         self.recovery_confirm_probes = int(recovery_confirm_probes)
         self.ema_alpha = float(ema_alpha)
         self.gpu_degraded_threshold = float(gpu_degraded_threshold)
+        self.min_gpu_ema_vk_ms = float(min_gpu_ema_vk_ms)
         self.batch_vulkan_ops = bool(batch_vulkan_ops)
         self.sticky_on_deadline = bool(sticky_on_deadline)
         self.sticky_enter_slow_ops: int | None = int(sticky_enter_slow_ops) if sticky_enter_slow_ops is not None else None
@@ -430,6 +434,11 @@ class HandoffRuntime:
 
         had_pending_batch = self._pending_vulkan_sync
         want_defer = bool(defer_vulkan_sync and start_dev == "vulkan" and use_uma and self.batch_vulkan_ops)
+        prev_model_gpu_ema = active_model.gpu_slowdown_ema if active_model is not None else 1.0
+        prev_model_gpu_obs = active_model.num_gpu_observations if active_model is not None else 0
+        allow_gpu_ema = (not (start_dev == "vulkan" and had_pending_batch)) and (
+            active_model is None or active_model.vk_full_ms >= self.min_gpu_ema_vk_ms
+        )
         if forward_kwargs is None:
             result = executor.run(
                 *args,
@@ -444,7 +453,7 @@ class HandoffRuntime:
                 start_device=start_dev,
                 defer_sync=want_defer,
                 trigger_reason_override=reason_override,
-                update_gpu_ema=not (start_dev == "vulkan" and had_pending_batch),
+                update_gpu_ema=allow_gpu_ema,
             )
         else:
             result = executor.run(
@@ -460,7 +469,7 @@ class HandoffRuntime:
                 start_device=start_dev,
                 defer_sync=want_defer,
                 trigger_reason_override=reason_override,
-                update_gpu_ema=not (start_dev == "vulkan" and had_pending_batch),
+                update_gpu_ema=allow_gpu_ema,
                 **forward_kwargs,
             )
 
@@ -474,7 +483,13 @@ class HandoffRuntime:
         if start_dev == "vulkan":
             self._sticky_ops_done += 1
             self._total_gpu_sticky_ops += 1
-            if not result.deferred_vulkan_sync and not had_pending_batch and active_model is not None and not gpu_busy_now:
+            if (
+                allow_gpu_ema
+                and not result.deferred_vulkan_sync
+                and active_model is not None
+                and eff_policy.enable_online_gpu_ema
+                and not gpu_busy_now
+            ):
                 self.gpu_slowdown_ema = active_model.gpu_slowdown_ema
         else:
             congested_reasons = ("slowdown", "stall", "sla_violation") + (("deadline",) if self.sticky_on_deadline else ())
@@ -502,7 +517,19 @@ class HandoffRuntime:
                 )
 
             if result.preempted and active_model is not None and not gpu_busy_now:
-                self.gpu_slowdown_ema = active_model.gpu_slowdown_ema
+                done_steps = result.cpu_tiles * max(1, result.total_k_steps) + result.completed_k
+                rem_frac = max(0.0, float(active_model.total_steps - done_steps) / float(max(1, active_model.total_steps)))
+                expected_vk_ms = active_model.vk_full_ms * min(1.0, rem_frac)
+                if (
+                    allow_gpu_ema
+                    and exec_policy is not None
+                    and eff_policy.enable_online_gpu_ema
+                    and expected_vk_ms >= self.min_gpu_ema_vk_ms
+                ):
+                    self.gpu_slowdown_ema = active_model.gpu_slowdown_ema
+                else:
+                    active_model.gpu_slowdown_ema = prev_model_gpu_ema
+                    active_model.num_gpu_observations = prev_model_gpu_obs
 
             if preempted_for_congestion:
                 self._total_preemptions += 1
@@ -594,6 +621,7 @@ class HandoffPipeline:
         self._consumed_roots: set[str] = set()
 
         self._uma_slots: dict[str, UMABufferPair] = {}
+        self._shared_slot_names: set[str] = set()
         self._cpu_slots: dict[str, Any] = {}
         self._prepared_uma_args: list[list[Any]] = []
         self._prepared_staging_args: list[list[Any]] = []
@@ -799,14 +827,39 @@ class HandoffPipeline:
         self,
         initial_tensors: dict[str, Any] | None = None,
         *,
+        shared_slots: Mapping[str, UMABufferPair] | None = None,
+        ignore_unused_shared: bool = False,
         warmup_vulkan: bool = True,
     ) -> dict[str, UMABufferPair]:
-        """Allocate persistent UMA slots once and bind them zero-copy across all ops."""
+        """Allocate persistent UMA slots once (or bind external ``shared_slots``) zero-copy across all ops."""
         if not self._ops:
             raise RuntimeError("Cannot prepare an empty HandoffPipeline")
 
+        bound_shared: set[str] = set()
+        if shared_slots:
+            for name, pair in shared_slots.items():
+                if name not in self._tensor_meta:
+                    if ignore_unused_shared:
+                        continue
+                    raise KeyError(f"Unknown pipeline tensor {name!r} in shared_slots")
+                if name in self._aliases:
+                    raise ValueError(f"Cannot bind shared UMA slot to alias {name!r}; bind root slot {self._resolve_root(name)!r} instead")
+                if not isinstance(pair, UMABufferPair):
+                    raise TypeError(f"Expected UMABufferPair for shared slot {name!r}, got {type(pair)}")
+                expected_shape, expected_dtype = self._tensor_meta[name]
+                if pair.device_id != self.vulkan_device_id:
+                    raise ValueError(f"Shared UMA slot {name!r} targets vulkan:{pair.device_id}, expected vulkan:{self.vulkan_device_id}")
+                if pair.shape != expected_shape or pair.dtype != expected_dtype:
+                    raise ValueError(
+                        f"Shared UMA slot {name!r} mismatch: expected shape={expected_shape}, dtype={expected_dtype}; "
+                        f"got shape={pair.shape}, dtype={pair.dtype}"
+                    )
+                self._uma_slots[name] = pair
+                bound_shared.add(name)
+        self._shared_slot_names = bound_shared
+
         for name, (shape, dtype) in self._tensor_meta.items():
-            if name in self._aliases:
+            if name in self._aliases or name in bound_shared:
                 continue
             existing = self._uma_slots.get(name)
             if existing is None or existing.shape != shape or existing.dtype != dtype:
@@ -839,6 +892,24 @@ class HandoffPipeline:
         self._prepared_op_bindings = prepared_bindings
         self._uma_prepared = True
         return dict(self._uma_slots)
+
+    def export_uma_slots(
+        self,
+        names: Sequence[str] | None = None,
+        *,
+        include_aliases: bool = False,
+    ) -> dict[str, UMABufferPair]:
+        """Return prepared UMA buffer pairs so downstream pipelines can share them via ``shared_slots``."""
+        if not self._uma_prepared:
+            raise RuntimeError("Cannot export UMA slots before prepare_uma() has been called")
+        if names is None:
+            return {name: pair for name, pair in self._uma_slots.items() if include_aliases or name not in self._aliases}
+        exported: dict[str, UMABufferPair] = {}
+        for name in names:
+            if name not in self._uma_slots:
+                raise KeyError(f"Unknown or unprepared UMA tensor slot {name!r}")
+            exported[name] = self._uma_slots[name]
+        return exported
 
     def prepare_staging(
         self,
@@ -898,6 +969,7 @@ class HandoffPipeline:
         runs: int = 2,
         num_cpu_threads: int | None = None,
         scalars: dict[str, Any] | None = None,
+        unique_executors: bool = False,
     ) -> dict[str, HandoffCostModel]:
         """Calibrate every operator in the pipeline on its bound persistent buffers."""
         if self.use_uma:
@@ -910,7 +982,12 @@ class HandoffPipeline:
             cached_args = self._prepared_staging_args
 
         models: dict[str, HandoffCostModel] = {}
+        seen_executors: dict[int, HandoffCostModel] = {}
         for idx, op in enumerate(self._ops):
+            eid = id(op.executor)
+            if unique_executors and eid in seen_executors:
+                models[op.name] = seen_executors[eid]
+                continue
             call_args = cached_args[idx]
             if scalars:
                 scalar_overrides = self._resolve_op_scalar_overrides(op, scalars, None)
@@ -918,13 +995,16 @@ class HandoffPipeline:
                     call_args = list(call_args)
                     for s_idx, s_val in scalar_overrides.items():
                         call_args[s_idx] = s_val
-            models[op.name] = op.executor.calibrate(
+            model = op.executor.calibrate(
                 *call_args,
                 use_uma=self.use_uma,
                 warmup=warmup,
                 runs=runs,
                 num_cpu_threads=num_cpu_threads,
             )
+            models[op.name] = model
+            if unique_executors:
+                seen_executors[eid] = model
         return models
 
     def _default_output_names(self) -> tuple[str, ...]:
@@ -1045,6 +1125,7 @@ class HandoffPipeline:
                 "recovery_confirm_probes": int(rt.recovery_confirm_probes),
                 "ema_alpha": float(rt.ema_alpha),
                 "gpu_degraded_threshold": float(rt.gpu_degraded_threshold),
+                "min_gpu_ema_vk_ms": float(rt.min_gpu_ema_vk_ms),
                 "batch_vulkan_ops": bool(rt.batch_vulkan_ops),
                 "sticky_on_deadline": bool(rt.sticky_on_deadline),
                 "sticky_enter_slow_ops": rt.sticky_enter_slow_ops,

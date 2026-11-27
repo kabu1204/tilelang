@@ -13,6 +13,13 @@ from .executor import (
     PreemptiveTileHandoffExecutor,
     compile_preemptive_tile_handoff,
 )
+from .llm_ops import (
+    make_decode_kv_attention_kernel,
+    make_fused_qkv_rope_kv_append_kernel,
+    make_fused_res_rmsnorm_kernel,
+    make_fused_swiglu_kernel,
+    make_rmsnorm_kernel,
+)
 from .pipeline import (
     DevicePreference,
     HandoffPipeline,
@@ -25,11 +32,14 @@ from .pipeline import (
 )
 from .quant import (
     apply_rope_reference,
+    concat_w4a16_weights,
     dequant_w4a16_reference,
     dequant_w8a16_reference,
     make_rope_kernel,
     make_w4a16_gemm_kernel,
+    make_w4a16_gemv_kernel,
     make_w8a16_gemm_kernel,
+    make_w8a16_gemv_kernel,
     pack_w4a16_weights,
     pack_w8a16_weights,
     precompute_rope_tables,
@@ -56,6 +66,7 @@ from .transforms import (
 )
 from .uma import (
     UMABufferPair,
+    alloc_shared_uma_slots,
     alloc_uma_tensor_pair,
     query_vulkan_uma_support,
     sync_vulkan_uma,
@@ -81,9 +92,11 @@ __all__ = [
     "RuntimeSnapshot",
     "StateBufferSpec",
     "UMABufferPair",
+    "alloc_shared_uma_slots",
     "alloc_uma_tensor_pair",
     "apply_rope_reference",
     "compile_preemptive_tile_handoff",
+    "concat_w4a16_weights",
     "dequant_w4a16_reference",
     "dequant_w8a16_reference",
     "get_cpu_hardware_info",
@@ -97,12 +110,19 @@ __all__ = [
     "make_cpu_kloop_preemptible_prim_func",
     "make_cpu_multicore_preemptible_prim_func",
     "make_cpu_preemptible_prim_func",
+    "make_decode_kv_attention_kernel",
+    "make_fused_qkv_rope_kv_append_kernel",
+    "make_fused_res_rmsnorm_kernel",
+    "make_fused_swiglu_kernel",
+    "make_rmsnorm_kernel",
     "make_rope_kernel",
     "make_vulkan_kloop_multicore_prim_func",
     "make_vulkan_kloop_offset_prim_func",
     "make_vulkan_offset_prim_func",
     "make_w4a16_gemm_kernel",
+    "make_w4a16_gemv_kernel",
     "make_w8a16_gemm_kernel",
+    "make_w8a16_gemv_kernel",
     "pack_w4a16_weights",
     "pack_w8a16_weights",
     "precompute_rope_tables",

@@ -1,5 +1,6 @@
 """Quantized (W4A16/W8A16) linear and RoPE single-source handoff kernels and helpers."""
 
+from collections.abc import Sequence
 import math
 from typing import Any
 
@@ -214,6 +215,7 @@ def make_w4a16_gemm_kernel(
 
     num_k_steps = K // block_K
     pack_per_block = block_K // 8
+    pack_per_group = group_size // 8
 
     if has_bias:
 
@@ -236,9 +238,8 @@ def make_w4a16_gemm_kernel(
                         k_pack = ko * pack_per_block + kp
                         n_idx = bx * block_N + ni
                         packed = QWeight[k_pack, n_idx]
+                        s = Scales[k_pack // pack_per_group, n_idx]
                         for b in T.unroll(8):
-                            k_abs = ko * block_K + kp * 8 + b
-                            s = Scales[k_abs // group_size, n_idx]
                             q = T.cast((packed >> T.uint32(b * 4)) & T.uint32(0xF), "int32") - 8
                             B_shared[kp * 8 + b, ni] = T.cast(q, dtype) * s
                     T.gemm(A_shared, B_shared, C_local)
@@ -267,9 +268,8 @@ def make_w4a16_gemm_kernel(
                     k_pack = ko * pack_per_block + kp
                     n_idx = bx * block_N + ni
                     packed = QWeight[k_pack, n_idx]
+                    s = Scales[k_pack // pack_per_group, n_idx]
                     for b in T.unroll(8):
-                        k_abs = ko * block_K + kp * 8 + b
-                        s = Scales[k_abs // group_size, n_idx]
                         q = T.cast((packed >> T.uint32(b * 4)) & T.uint32(0xF), "int32") - 8
                         B_shared[kp * 8 + b, ni] = T.cast(q, dtype) * s
                 T.gemm(A_shared, B_shared, C_local)
@@ -277,6 +277,343 @@ def make_w4a16_gemm_kernel(
         return C
 
     return w4a16_gemm
+
+
+def concat_w4a16_weights(pairs: Sequence[tuple[Any, Any]]) -> tuple[Any, Any]:
+    """Concatenate packed W4A16 ``(qweight, scales)`` pairs along the output dimension ``N``."""
+    import torch
+
+    if not pairs:
+        raise ValueError("concat_w4a16_weights requires at least one (qweight, scales) pair")
+    qweights = []
+    scales_list = []
+    k_pack_expected: int | None = None
+    k_groups_expected: int | None = None
+    for idx, (qw, sc) in enumerate(pairs):
+        if qw.ndim != 2 or sc.ndim != 2:
+            raise ValueError(f"Pair {idx} must contain 2D tensors, got shapes {tuple(qw.shape)} and {tuple(sc.shape)}")
+        if int(qw.shape[1]) != int(sc.shape[1]):
+            raise ValueError(f"Pair {idx} N mismatch between qweight {tuple(qw.shape)} and scales {tuple(sc.shape)}")
+        if k_pack_expected is None:
+            k_pack_expected = int(qw.shape[0])
+            k_groups_expected = int(sc.shape[0])
+        elif int(qw.shape[0]) != k_pack_expected or int(sc.shape[0]) != k_groups_expected:
+            raise ValueError(
+                f"Pair {idx} K-dimension mismatch: expected ({k_pack_expected}, {k_groups_expected}), "
+                f"got ({int(qw.shape[0])}, {int(sc.shape[0])})"
+            )
+        qweights.append(qw)
+        scales_list.append(sc)
+    return torch.cat(qweights, dim=1).contiguous(), torch.cat(scales_list, dim=1).contiguous()
+
+
+def _resolve_gemv_schedule(
+    N: int,
+    K: int,
+    block_N: int | None,
+    k_threads: int | None,
+    group_size: int,
+) -> tuple[int, int]:
+    """Choose ``(block_N, k_threads)`` for quantized decode GEMV kernels."""
+    if N <= 0 or K <= 0:
+        raise ValueError(f"N={N} and K={K} must be positive")
+    if group_size <= 0 or K % group_size != 0:
+        raise ValueError(f"group_size={group_size} must be positive and divide K={K}")
+    num_groups = K // group_size
+
+    if k_threads is None:
+        if K >= 2048 and num_groups % 8 == 0 and (num_groups // 8) >= 2:
+            resolved_kt = 8
+        elif num_groups % 4 == 0 and (num_groups // 4) >= 2:
+            resolved_kt = 4
+        elif num_groups % 2 == 0 and (num_groups // 2) >= 2:
+            resolved_kt = 2
+        else:
+            resolved_kt = 1
+    else:
+        resolved_kt = int(k_threads)
+        if resolved_kt < 1 or num_groups % resolved_kt != 0:
+            raise ValueError(f"k_threads={resolved_kt} must be >= 1 and divide K // group_size = {num_groups}")
+
+    if block_N is None:
+        if resolved_kt >= 8 and N % 16 == 0 and (N // 16) <= 128:
+            resolved_bn = 16
+        elif N % 32 == 0:
+            resolved_bn = 32
+        elif N % 16 == 0:
+            resolved_bn = 16
+        else:
+            resolved_bn = next(d for d in (8, 4, 2, 1) if N % d == 0)
+    else:
+        resolved_bn = int(block_N)
+        if resolved_bn < 1 or N % resolved_bn != 0:
+            raise ValueError(f"block_N={resolved_bn} must be >= 1 and divide N={N}")
+
+    return resolved_bn, resolved_kt
+
+
+def make_w4a16_gemv_kernel(
+    N: int,
+    K: int,
+    block_N: int | None = None,
+    k_threads: int | None = None,
+    group_size: int = 32,
+    dtype: str = "float16",
+    accum_dtype: str = "float32",
+    out_dtype: str | None = None,
+    has_bias: bool = False,
+):
+    """Build a single-source CPU + Vulkan W4A16 Decode GEMV PrimFunc (``M=1``).
+
+    Uses register-level 4-bit nibble unpacking, ``A_shared`` caching, and cross-thread
+    K-reduction (``T.reduce_sum``) so Decode matches ``pack_w4a16_weights`` layout zero-copy
+    while keeping the K-loop preemptible along ``num_k_steps = K // (k_threads * group_size)``.
+    """
+    if K % 8 != 0 or group_size % 8 != 0:
+        raise ValueError(f"K={K} and group_size={group_size} must be multiples of 8")
+    resolved_bn, resolved_kt = _resolve_gemv_schedule(N, K, block_N, k_threads, group_size)
+    resolved_out_dtype = out_dtype or dtype
+    block_K = resolved_kt * group_size
+    num_k_steps = K // block_K
+    pack_per_group = group_size // 8
+    threads = resolved_kt * resolved_bn
+
+    if has_bias:
+
+        @T.prim_func
+        def w4a16_gemv_bias(
+            A: T.Tensor((1, K), dtype),
+            QWeight: T.Tensor((K // 8, N), "uint32"),
+            Scales: T.Tensor((K // group_size, N), dtype),
+            Bias: T.Tensor((N,), dtype),
+        ):
+            C = T.empty((1, N), resolved_out_dtype)
+            with T.Kernel(T.ceildiv(N, resolved_bn), 1, threads=threads) as (bx, by):
+                A_shared = T.alloc_shared((block_K,), dtype)
+                if resolved_kt > 1:
+                    C_part = T.alloc_fragment((resolved_kt, resolved_bn), accum_dtype)
+                    C_red = T.alloc_fragment((resolved_bn,), accum_dtype)
+                    T.clear(C_part)
+                    for ko in T.Pipelined(num_k_steps, num_stages=0):
+                        for kk in T.Parallel(block_K):
+                            A_shared[kk] = A[0, ko * block_K + kk]
+                        for tk, j in T.Parallel(resolved_kt, resolved_bn):
+                            n_idx = bx * resolved_bn + j
+                            g_idx = ko * resolved_kt + tk
+                            s = T.cast(Scales[g_idx, n_idx], accum_dtype)
+                            acc_g = T.alloc_var(accum_dtype, 0.0)
+                            for wp in T.unroll(pack_per_group):
+                                packed = QWeight[g_idx * pack_per_group + wp, n_idx]
+                                for b in T.unroll(8):
+                                    a_val = T.cast(A_shared[tk * group_size + wp * 8 + b], accum_dtype)
+                                    q_val = T.cast(T.cast((packed >> T.uint32(b * 4)) & T.uint32(0xF), "int32") - 8, accum_dtype)
+                                    acc_g = acc_g + a_val * q_val
+                            C_part[tk, j] += acc_g * s
+                    T.reduce_sum(C_part, C_red, dim=0)
+                    for j in T.Parallel(resolved_bn):
+                        n_idx = bx * resolved_bn + j
+                        C[0, n_idx] = T.cast(C_red[j] + T.cast(Bias[n_idx], accum_dtype), resolved_out_dtype)
+                else:
+                    C_local = T.alloc_fragment((resolved_bn,), accum_dtype)
+                    T.clear(C_local)
+                    for ko in T.Pipelined(num_k_steps, num_stages=0):
+                        for kk in T.Parallel(block_K):
+                            A_shared[kk] = A[0, ko * block_K + kk]
+                        for j in T.Parallel(resolved_bn):
+                            n_idx = bx * resolved_bn + j
+                            s = T.cast(Scales[ko, n_idx], accum_dtype)
+                            acc_g = T.alloc_var(accum_dtype, 0.0)
+                            for wp in T.unroll(pack_per_group):
+                                packed = QWeight[ko * pack_per_group + wp, n_idx]
+                                for b in T.unroll(8):
+                                    a_val = T.cast(A_shared[wp * 8 + b], accum_dtype)
+                                    q_val = T.cast(T.cast((packed >> T.uint32(b * 4)) & T.uint32(0xF), "int32") - 8, accum_dtype)
+                                    acc_g = acc_g + a_val * q_val
+                            C_local[j] += acc_g * s
+                    for j in T.Parallel(resolved_bn):
+                        n_idx = bx * resolved_bn + j
+                        C[0, n_idx] = T.cast(C_local[j] + T.cast(Bias[n_idx], accum_dtype), resolved_out_dtype)
+            return C
+
+        return w4a16_gemv_bias
+
+    @T.prim_func
+    def w4a16_gemv(
+        A: T.Tensor((1, K), dtype),
+        QWeight: T.Tensor((K // 8, N), "uint32"),
+        Scales: T.Tensor((K // group_size, N), dtype),
+    ):
+        C = T.empty((1, N), resolved_out_dtype)
+        with T.Kernel(T.ceildiv(N, resolved_bn), 1, threads=threads) as (bx, by):
+            A_shared = T.alloc_shared((block_K,), dtype)
+            if resolved_kt > 1:
+                C_part = T.alloc_fragment((resolved_kt, resolved_bn), accum_dtype)
+                C_red = T.alloc_fragment((resolved_bn,), accum_dtype)
+                T.clear(C_part)
+                for ko in T.Pipelined(num_k_steps, num_stages=0):
+                    for kk in T.Parallel(block_K):
+                        A_shared[kk] = A[0, ko * block_K + kk]
+                    for tk, j in T.Parallel(resolved_kt, resolved_bn):
+                        n_idx = bx * resolved_bn + j
+                        g_idx = ko * resolved_kt + tk
+                        s = T.cast(Scales[g_idx, n_idx], accum_dtype)
+                        acc_g = T.alloc_var(accum_dtype, 0.0)
+                        for wp in T.unroll(pack_per_group):
+                            packed = QWeight[g_idx * pack_per_group + wp, n_idx]
+                            for b in T.unroll(8):
+                                a_val = T.cast(A_shared[tk * group_size + wp * 8 + b], accum_dtype)
+                                q_val = T.cast(T.cast((packed >> T.uint32(b * 4)) & T.uint32(0xF), "int32") - 8, accum_dtype)
+                                acc_g = acc_g + a_val * q_val
+                        C_part[tk, j] += acc_g * s
+                T.reduce_sum(C_part, C_red, dim=0)
+                for j in T.Parallel(resolved_bn):
+                    C[0, bx * resolved_bn + j] = T.cast(C_red[j], resolved_out_dtype)
+            else:
+                C_local = T.alloc_fragment((resolved_bn,), accum_dtype)
+                T.clear(C_local)
+                for ko in T.Pipelined(num_k_steps, num_stages=0):
+                    for kk in T.Parallel(block_K):
+                        A_shared[kk] = A[0, ko * block_K + kk]
+                    for j in T.Parallel(resolved_bn):
+                        n_idx = bx * resolved_bn + j
+                        s = T.cast(Scales[ko, n_idx], accum_dtype)
+                        acc_g = T.alloc_var(accum_dtype, 0.0)
+                        for wp in T.unroll(pack_per_group):
+                            packed = QWeight[ko * pack_per_group + wp, n_idx]
+                            for b in T.unroll(8):
+                                a_val = T.cast(A_shared[wp * 8 + b], accum_dtype)
+                                q_val = T.cast(T.cast((packed >> T.uint32(b * 4)) & T.uint32(0xF), "int32") - 8, accum_dtype)
+                                acc_g = acc_g + a_val * q_val
+                        C_local[j] += acc_g * s
+                for j in T.Parallel(resolved_bn):
+                    C[0, bx * resolved_bn + j] = T.cast(C_local[j], resolved_out_dtype)
+        return C
+
+    return w4a16_gemv
+
+
+def make_w8a16_gemv_kernel(
+    N: int,
+    K: int,
+    block_N: int | None = None,
+    k_threads: int | None = None,
+    group_size: int = 32,
+    dtype: str = "float16",
+    accum_dtype: str = "float32",
+    out_dtype: str | None = None,
+    has_bias: bool = False,
+):
+    """Build a single-source CPU + Vulkan W8A16 Decode GEMV PrimFunc (``M=1``)."""
+    resolved_bn, resolved_kt = _resolve_gemv_schedule(N, K, block_N, k_threads, group_size)
+    resolved_out_dtype = out_dtype or dtype
+    block_K = resolved_kt * group_size
+    num_k_steps = K // block_K
+    threads = resolved_kt * resolved_bn
+
+    if has_bias:
+
+        @T.prim_func
+        def w8a16_gemv_bias(
+            A: T.Tensor((1, K), dtype),
+            QWeight: T.Tensor((K, N), "int8"),
+            Scales: T.Tensor((K // group_size, N), dtype),
+            Bias: T.Tensor((N,), dtype),
+        ):
+            C = T.empty((1, N), resolved_out_dtype)
+            with T.Kernel(T.ceildiv(N, resolved_bn), 1, threads=threads) as (bx, by):
+                A_shared = T.alloc_shared((block_K,), dtype)
+                if resolved_kt > 1:
+                    C_part = T.alloc_fragment((resolved_kt, resolved_bn), accum_dtype)
+                    C_red = T.alloc_fragment((resolved_bn,), accum_dtype)
+                    T.clear(C_part)
+                    for ko in T.Pipelined(num_k_steps, num_stages=0):
+                        for kk in T.Parallel(block_K):
+                            A_shared[kk] = A[0, ko * block_K + kk]
+                        for tk, j in T.Parallel(resolved_kt, resolved_bn):
+                            n_idx = bx * resolved_bn + j
+                            g_idx = ko * resolved_kt + tk
+                            s = T.cast(Scales[g_idx, n_idx], accum_dtype)
+                            acc_g = T.alloc_var(accum_dtype, 0.0)
+                            for kk in T.unroll(group_size):
+                                a_val = T.cast(A_shared[tk * group_size + kk], accum_dtype)
+                                q_val = T.cast(QWeight[g_idx * group_size + kk, n_idx], accum_dtype)
+                                acc_g = acc_g + a_val * q_val
+                            C_part[tk, j] += acc_g * s
+                    T.reduce_sum(C_part, C_red, dim=0)
+                    for j in T.Parallel(resolved_bn):
+                        n_idx = bx * resolved_bn + j
+                        C[0, n_idx] = T.cast(C_red[j] + T.cast(Bias[n_idx], accum_dtype), resolved_out_dtype)
+                else:
+                    C_local = T.alloc_fragment((resolved_bn,), accum_dtype)
+                    T.clear(C_local)
+                    for ko in T.Pipelined(num_k_steps, num_stages=0):
+                        for kk in T.Parallel(block_K):
+                            A_shared[kk] = A[0, ko * block_K + kk]
+                        for j in T.Parallel(resolved_bn):
+                            n_idx = bx * resolved_bn + j
+                            s = T.cast(Scales[ko, n_idx], accum_dtype)
+                            acc_g = T.alloc_var(accum_dtype, 0.0)
+                            for kk in T.unroll(group_size):
+                                a_val = T.cast(A_shared[kk], accum_dtype)
+                                q_val = T.cast(QWeight[ko * group_size + kk, n_idx], accum_dtype)
+                                acc_g = acc_g + a_val * q_val
+                            C_local[j] += acc_g * s
+                    for j in T.Parallel(resolved_bn):
+                        n_idx = bx * resolved_bn + j
+                        C[0, n_idx] = T.cast(C_local[j] + T.cast(Bias[n_idx], accum_dtype), resolved_out_dtype)
+            return C
+
+        return w8a16_gemv_bias
+
+    @T.prim_func
+    def w8a16_gemv(
+        A: T.Tensor((1, K), dtype),
+        QWeight: T.Tensor((K, N), "int8"),
+        Scales: T.Tensor((K // group_size, N), dtype),
+    ):
+        C = T.empty((1, N), resolved_out_dtype)
+        with T.Kernel(T.ceildiv(N, resolved_bn), 1, threads=threads) as (bx, by):
+            A_shared = T.alloc_shared((block_K,), dtype)
+            if resolved_kt > 1:
+                C_part = T.alloc_fragment((resolved_kt, resolved_bn), accum_dtype)
+                C_red = T.alloc_fragment((resolved_bn,), accum_dtype)
+                T.clear(C_part)
+                for ko in T.Pipelined(num_k_steps, num_stages=0):
+                    for kk in T.Parallel(block_K):
+                        A_shared[kk] = A[0, ko * block_K + kk]
+                    for tk, j in T.Parallel(resolved_kt, resolved_bn):
+                        n_idx = bx * resolved_bn + j
+                        g_idx = ko * resolved_kt + tk
+                        s = T.cast(Scales[g_idx, n_idx], accum_dtype)
+                        acc_g = T.alloc_var(accum_dtype, 0.0)
+                        for kk in T.unroll(group_size):
+                            a_val = T.cast(A_shared[tk * group_size + kk], accum_dtype)
+                            q_val = T.cast(QWeight[g_idx * group_size + kk, n_idx], accum_dtype)
+                            acc_g = acc_g + a_val * q_val
+                        C_part[tk, j] += acc_g * s
+                T.reduce_sum(C_part, C_red, dim=0)
+                for j in T.Parallel(resolved_bn):
+                    C[0, bx * resolved_bn + j] = T.cast(C_red[j], resolved_out_dtype)
+            else:
+                C_local = T.alloc_fragment((resolved_bn,), accum_dtype)
+                T.clear(C_local)
+                for ko in T.Pipelined(num_k_steps, num_stages=0):
+                    for kk in T.Parallel(block_K):
+                        A_shared[kk] = A[0, ko * block_K + kk]
+                    for j in T.Parallel(resolved_bn):
+                        n_idx = bx * resolved_bn + j
+                        s = T.cast(Scales[ko, n_idx], accum_dtype)
+                        acc_g = T.alloc_var(accum_dtype, 0.0)
+                        for kk in T.unroll(group_size):
+                            a_val = T.cast(A_shared[kk], accum_dtype)
+                            q_val = T.cast(QWeight[ko * group_size + kk, n_idx], accum_dtype)
+                            acc_g = acc_g + a_val * q_val
+                        C_local[j] += acc_g * s
+                for j in T.Parallel(resolved_bn):
+                    C[0, bx * resolved_bn + j] = T.cast(C_local[j], resolved_out_dtype)
+        return C
+
+    return w8a16_gemv
 
 
 def make_w8a16_gemm_kernel(

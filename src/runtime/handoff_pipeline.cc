@@ -203,6 +203,7 @@ struct RuntimeConfig {
   int64_t recovery_confirm_probes{1};
   double ema_alpha{0.35};
   double gpu_degraded_threshold{2.5};
+  double min_gpu_ema_vk_ms{2.0};
   bool batch_vulkan_ops{true};
   bool sticky_on_deadline{false};
   bool has_sticky_enter_slow_ops{false};
@@ -433,6 +434,9 @@ public:
     }
     if (auto opt = rt_map.Get(ffi::String("gpu_degraded_threshold"))) {
       rt_cfg_.gpu_degraded_threshold = opt->cast<double>();
+    }
+    if (auto opt = rt_map.Get(ffi::String("min_gpu_ema_vk_ms"))) {
+      rt_cfg_.min_gpu_ema_vk_ms = std::max(0.0, opt->cast<double>());
     }
     if (auto opt = rt_map.Get(ffi::String("batch_vulkan_ops"))) {
       rt_cfg_.batch_vulkan_ops = opt->cast<bool>();
@@ -1013,6 +1017,7 @@ public:
       bool preempted = false;
       bool deferred_sync_res = false;
       bool used_overlap = false;
+      bool gpu_ema_updated = false;
       double cpu_ms = 0.0;
       double vk_kernel_ms = 0.0;
       double trigger_time_ms = 0.0;
@@ -1042,8 +1047,10 @@ public:
             reason_override.empty() ? "direct_vulkan" : reason_override;
 
         if (update_gpu_ema && !want_defer && op.cost.calibrated &&
-            eff_policy.enable_online_gpu_ema && !op_gpu_busy_now) {
+            eff_policy.enable_online_gpu_ema && !op_gpu_busy_now &&
+            op.cost.vk_full_ms >= rt_cfg_.min_gpu_ema_vk_ms) {
           op.cost.UpdateGpuObservation(1.0, vk_kernel_ms);
+          gpu_ema_updated = true;
         }
       } else {
         std::string bypass_reason;
@@ -1323,7 +1330,12 @@ public:
                 std::max(0.0,
                          static_cast<double>(op.total_steps - done_steps)) /
                 static_cast<double>(op.total_steps);
-            op.cost.UpdateGpuObservation(rem_frac, vk_kernel_ms);
+            const double expected_vk_ms =
+                op.cost.vk_full_ms * std::min(1.0, rem_frac);
+            if (expected_vk_ms >= rt_cfg_.min_gpu_ema_vk_ms) {
+              op.cost.UpdateGpuObservation(rem_frac, vk_kernel_ms);
+              gpu_ema_updated = true;
+            }
           }
         }
 
@@ -1360,8 +1372,7 @@ public:
         ++rt.sticky_ops_done;
         ++rt.total_gpu_sticky_ops;
         ++num_sticky;
-        if (!deferred_sync_res && !had_pending_batch && op.cost.calibrated &&
-            !op_gpu_busy_now) {
+        if (gpu_ema_updated) {
           rt.gpu_slowdown_ema = op.cost.gpu_slowdown_ema;
         }
       } else {
@@ -1406,7 +1417,7 @@ public:
                              (1.0 - rt_cfg_.ema_alpha) * rt.cpu_slowdown_ema,
                          1.0, 20.0);
         }
-        if (preempted && op.cost.calibrated && !op_gpu_busy_now) {
+        if (gpu_ema_updated) {
           rt.gpu_slowdown_ema = op.cost.gpu_slowdown_ema;
         }
         if (preempted_for_congestion) {

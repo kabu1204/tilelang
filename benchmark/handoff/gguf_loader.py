@@ -289,6 +289,81 @@ class GGUFFile:
         w_kn = self.load_tensor_f32(name).T.contiguous()
         return pack_w4a16_weights(w_kn, group_size=group_size)
 
+    def load_linear_w8a16(self, name: str, group_size: int = 32):
+        """Load 2D linear weight ``name`` into TileLang W8A16 ``(qweight_int8, scales_f16)`` of shapes ``(K, N)`` & ``(K//g, N)``.
+
+        When the source tensor uses GGML ``Q8_0`` with ``group_size=32``, int8 weights and FP16 scales
+        are repacked losslessly without float dequantization/re-quantization.
+        """
+        import torch
+
+        from tilelang.handoff.quant import pack_w8a16_weights
+
+        info = self.tensors[name]
+        if len(info.dims) != 2:
+            raise ValueError(f"Expected 2D weight tensor for {name!r}, got dims={info.dims}")
+        K, N = int(info.dims[0]), int(info.dims[1])
+        if info.ggml_type == GGML_TYPE_Q8_0 and group_size == 32:
+            raw = self._raw_bytes(info)
+            blocks = np.frombuffer(raw, dtype=np.uint8).reshape(N, K // 32, 34)
+            scales_nk = np.ascontiguousarray(blocks[:, :, :2].view(np.float16).reshape(N, K // 32).T)
+            qs_kn = np.ascontiguousarray(blocks[:, :, 2:].view(np.int8).reshape(N, K).T)
+            return torch.from_numpy(qs_kn), torch.from_numpy(scales_nk)
+
+        w_kn = self.load_tensor_f32(name).T.contiguous()
+        return pack_w8a16_weights(w_kn, group_size=group_size)
+
+    def lookup_embedding_f16(self, token_ids: Sequence[int], name: str = "token_embd.weight"):
+        """Dequantize only the requested ``token_ids`` rows from a 2D embedding table into ``(len(ids), H)`` float16."""
+        import torch
+
+        info = self.tensors[name]
+        if len(info.dims) != 2:
+            raise ValueError(f"Expected 2D embedding tensor for {name!r}, got dims={info.dims}")
+        H, vocab_size = int(info.dims[0]), int(info.dims[1])
+        ids = [int(tid) for tid in token_ids]
+        for tid in ids:
+            if tid < 0 or tid >= vocab_size:
+                raise IndexError(f"Token id {tid} out of bounds for embedding table {name!r} with vocab_size={vocab_size}")
+        if not ids:
+            return torch.empty((0, H), dtype=torch.float16)
+
+        row_bytes = _tensor_nbytes(info.ggml_type, (H,))
+        out = np.empty((len(ids), H), dtype=np.float16)
+        raw_mv = self._raw_bytes(info)
+
+        if info.ggml_type == GGML_TYPE_F32:
+            for i, tid in enumerate(ids):
+                sl = raw_mv[tid * row_bytes : (tid + 1) * row_bytes]
+                out[i] = np.frombuffer(sl, dtype=np.float32).astype(np.float16)
+        elif info.ggml_type == GGML_TYPE_F16:
+            for i, tid in enumerate(ids):
+                sl = raw_mv[tid * row_bytes : (tid + 1) * row_bytes]
+                out[i] = np.frombuffer(sl, dtype=np.float16)
+        elif info.ggml_type == GGML_TYPE_Q8_0:
+            n_blocks = H // 32
+            for i, tid in enumerate(ids):
+                sl = raw_mv[tid * row_bytes : (tid + 1) * row_bytes]
+                blocks = np.frombuffer(sl, dtype=np.uint8).reshape(n_blocks, 34)
+                scales = blocks[:, :2].view(np.float16).astype(np.float32)
+                qs = blocks[:, 2:].view(np.int8).astype(np.float32)
+                out[i] = (qs * scales).reshape(H).astype(np.float16)
+        elif info.ggml_type == GGML_TYPE_Q4_0:
+            n_blocks = H // 32
+            for i, tid in enumerate(ids):
+                sl = raw_mv[tid * row_bytes : (tid + 1) * row_bytes]
+                blocks = np.frombuffer(sl, dtype=np.uint8).reshape(n_blocks, 18)
+                scales = blocks[:, :2].view(np.float16).astype(np.float32)
+                qs = blocks[:, 2:]
+                low = (qs & np.uint8(0x0F)).astype(np.int32) - 8
+                high = (qs >> np.uint8(4)).astype(np.int32) - 8
+                unpacked = np.concatenate([low, high], axis=1).astype(np.float32)
+                out[i] = (unpacked * scales).reshape(H).astype(np.float16)
+        else:
+            raise NotImplementedError(f"Unsupported ggml_type={info.ggml_type} for {name}")
+
+        return torch.from_numpy(np.ascontiguousarray(out))
+
 
 def _bytes_to_unicode() -> dict[int, str]:
     bs = list(range(ord("!"), ord("~") + 1)) + list(range(ord("¡"), ord("¬") + 1)) + list(range(ord("®"), ord("ÿ") + 1))
@@ -304,7 +379,7 @@ def _bytes_to_unicode() -> dict[int, str]:
 
 _GPT2_B2U = _bytes_to_unicode()
 _GPT2_U2B = {v: k for k, v in _GPT2_B2U.items()}
-_PRETOKENIZE_RE = re.compile(r"""'(?:[sdmt]|ll|ve|re)| ?[^\s\W0-9_]+| ?[0-9]+| ?[^\s\w]+|\s+(?!\S)|\s+""")
+_PRETOKENIZE_RE = re.compile(r"""(?i:'s|'t|'re|'ve|'m|'ll|'d)| ?[^\s\W0-9_]+| ?[0-9]| ?[^\s\w]+|\s+(?!\S)|\s+""")
 
 
 class SimpleBPETokenizer:
@@ -334,6 +409,18 @@ class SimpleBPETokenizer:
                 if ttype in (3, 4):  # GGUF control / user-defined special tokens
                     self._special_tokens.add(tok)
         self._bpe_cache: dict[str, tuple[str, ...]] = {}
+
+    @property
+    def stop_token_ids(self) -> set[int]:
+        """Return token IDs that should stop autoregressive generation."""
+        stops: set[int] = set()
+        if self.eos_id is not None:
+            stops.add(int(self.eos_id))
+        for tok in ("<|im_end|>", "<|endoftext|>"):
+            tid = self.token_to_id.get(tok)
+            if tid is not None:
+                stops.add(int(tid))
+        return stops
 
     @classmethod
     def from_gguf(cls, gguf: GGUFFile) -> SimpleBPETokenizer:

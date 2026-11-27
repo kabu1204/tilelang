@@ -31,11 +31,12 @@ TileLang includes a single-source heterogeneous execution framework (`tilelang.h
 | AST Analysis | [`tilelang/handoff/analysis.py`](../../tilelang/handoff/analysis.py) | Extracts `KernelGridInfo`, `OutputTileSpec` (`row_major_2d`, `linear_1d`, `contiguous_slabs`, `full`), and multi-buffer `ReductionLoopInfo`. |
 | IR Transforms | [`tilelang/handoff/transforms.py`](../../tilelang/handoff/transforms.py) | Generates single-core and multi-core work-stealing CPU (`tl_atomic_claim_tile_i32`) and offset-resumable Vulkan `PrimFunc`s. |
 | Executor | [`tilelang/handoff/executor.py`](../../tilelang/handoff/executor.py) | `PreemptiveTileHandoffExecutor` and `compile_preemptive_tile_handoff`; caches parameter specs, CPU control scratchpads, `call_argv` entry pointers, and raw Vulkan FFI callables. |
-| Quantized & RoPE | [`tilelang/handoff/quant.py`](../../tilelang/handoff/quant.py) | Single-source `W4A16` (`uint32` 8-nibble pack, group scales), `W8A16` (`int8`), and half-split `RoPE` kernels plus packing and reference helpers. |
+| Quantized & RoPE | [`tilelang/handoff/quant.py`](../../tilelang/handoff/quant.py) | Single-source `W4A16` (`uint32` 8-nibble pack, group scales) and `W8A16` (`int8`) GEMM + register-unpack Decode GEMV kernels, `concat_w4a16_weights`, and half-split `RoPE` kernels plus packing/reference helpers. |
+| Fused LLM Ops | [`tilelang/handoff/llm_ops.py`](../../tilelang/handoff/llm_ops.py) | Fused single-source Transformer kernels: tiled `RMSNorm`, `Residual+RMSNorm`, `SplitHeads+RoPE+KVAppend`, `SwiGLU`, and early-skip GQA `Decode/Prefill` KV-cache FlashAttention. |
 | Staging Copyback | [`tilelang/handoff/copyback.py`](../../tilelang/handoff/copyback.py) | Disjoint tail and scattered resumed-tile host copyback for non-UMA staging modes (`prestaged` / `ondemand`). |
 | Scheduler & Monitor | [`tilelang/handoff/scheduler.py`](../../tilelang/handoff/scheduler.py) | `HandoffCostModel`, `AdaptiveHandoffPolicy`, `HandoffMonitorHandle` (RAII context manager), and native pool/monitor FFI bindings. |
-| Pipeline Runtime | [`tilelang/handoff/pipeline.py`](../../tilelang/handoff/pipeline.py) | `HandoffRuntime` (cross-op sticky GPU hysteresis + backoff) and `HandoffPipeline` (shared UMA slot graph, aliases, C++ hot-path runner via `use_native_runner`, batched sync, dynamic scalars). |
-| UMA Runtime | [`tilelang/handoff/uma.py`](../../tilelang/handoff/uma.py) & [`src/vulkan/uma_buffer.cc`](../../src/vulkan/uma_buffer.cc) | Shared `HOST_VISIBLE \| HOST_COHERENT` `VkDeviceMemory` wrapped as paired CPU `torch.Tensor` and Vulkan `TVMTensor` (`float16`/`float32`/`int8`/`uint8`/`int32`/`uint32`). |
+| Pipeline Runtime | [`tilelang/handoff/pipeline.py`](../../tilelang/handoff/pipeline.py) | `HandoffRuntime` (cross-op sticky GPU hysteresis + backoff) and `HandoffPipeline` (shared UMA slot graph via `shared_slots` / `export_uma_slots`, `calibrate(unique_executors=True)`, aliases, C++ hot-path runner via `use_native_runner`, batched sync, dynamic scalars). |
+| UMA Runtime | [`tilelang/handoff/uma.py`](../../tilelang/handoff/uma.py) & [`src/vulkan/uma_buffer.cc`](../../src/vulkan/uma_buffer.cc) | Shared `HOST_VISIBLE \| HOST_COHERENT` `VkDeviceMemory` wrapped as paired CPU `torch.Tensor` and Vulkan `TVMTensor` (`float16`/`float32`/`int8`/`uint8`/`int32`/`uint32`), plus `alloc_shared_uma_slots`. |
 | Native Runtime | [`src/runtime/handoff_internal.h`](../../src/runtime/handoff_internal.h), [`src/runtime/handoff_monitor.cc`](../../src/runtime/handoff_monitor.cc), [`src/runtime/handoff_pipeline.cc`](../../src/runtime/handoff_pipeline.cc), [`src/runtime/handoff_pool.cc`](../../src/runtime/handoff_pool.cc) | Resident C++ monitor pool (`ResidentMonitorWorker`), microsecond-accurate deadline/adaptive polling, C++ `NativePipeline` hot-path runner (`call_argv` + direct Vulkan dispatch), and persistent CPU worker pool. |
 
 ---
@@ -125,7 +126,8 @@ python -m pytest \
   testing/python/vulkan/test_vulkan_preemptive_handoff.py \
   testing/python/cpu/test_tilelang_cpu_dual_target.py -ra
 
-# Run Step 1-9 reproducible handoff benchmarks (see benchmark/handoff/README.md)
+# Run Step 1-10 reproducible handoff benchmarks (see benchmark/handoff/README.md)
 python benchmark/handoff/bench_step8_llm_decode_and_resident_monitor.py
 python benchmark/handoff/bench_step9_w4a16_llm_and_cpp_pipeline.py
+python benchmark/handoff/bench_step10_w4a16_decode_opt_and_gguf.py
 ```
