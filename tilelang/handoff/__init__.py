@@ -28,8 +28,10 @@ from .scheduler import (
     HandoffMonitorHandle,
     MonitorTelemetry,
     get_cpu_hardware_info,
+    get_native_monitor_stats,
     has_native_handoff_monitor,
     has_native_handoff_pool,
+    warmup_native_handoff_monitor,
 )
 from .transforms import (
     make_cpu_kloop_multicore_preemptible_prim_func,
@@ -70,6 +72,7 @@ __all__ = [
     "alloc_uma_tensor_pair",
     "compile_preemptive_tile_handoff",
     "get_cpu_hardware_info",
+    "get_native_monitor_stats",
     "has_native_handoff_monitor",
     "has_native_handoff_pool",
     "inspect_kernel_grid",
@@ -84,4 +87,5 @@ __all__ = [
     "query_vulkan_uma_support",
     "sync_vulkan_uma",
     "uma_from_cpu_tensor",
+    "warmup_native_handoff_monitor",
 ]

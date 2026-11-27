@@ -93,11 +93,8 @@ class HandoffCostModel:
         expected_var = self.vk_full_ms * min(1.0, float(remaining_fraction))
         actual_var = max(0.05, float(observed_vk_total_ms) - self.vk_fixed_ms)
         ratio = max(0.5, min(10.0, actual_var / expected_var))
-        if self.num_gpu_observations == 0:
-            self.gpu_slowdown_ema = ratio
-        else:
-            a = min(1.0, max(0.0, float(alpha)))
-            self.gpu_slowdown_ema = max(0.5, min(10.0, a * ratio + (1.0 - a) * self.gpu_slowdown_ema))
+        a = min(1.0, max(0.0, float(alpha)))
+        self.gpu_slowdown_ema = max(0.5, min(10.0, a * ratio + (1.0 - a) * self.gpu_slowdown_ema))
         self.num_gpu_observations += 1
 
 
@@ -164,12 +161,54 @@ class MonitorTelemetry:
     overlap_error: str = ""
 
 
+_NATIVE_MONITOR_FNS_RESOLVED = False
+_NATIVE_START_MONITOR_FN: Any = None
+_NATIVE_STOP_MONITOR_FN: Any = None
+_NATIVE_WARMUP_MONITOR_FN: Any = None
+_NATIVE_MONITOR_STATS_FN: Any = None
+
+
+def _resolve_native_monitor_fns() -> tuple[Any, Any, Any, Any]:
+    global _NATIVE_MONITOR_FNS_RESOLVED
+    global _NATIVE_START_MONITOR_FN
+    global _NATIVE_STOP_MONITOR_FN
+    global _NATIVE_WARMUP_MONITOR_FN
+    global _NATIVE_MONITOR_STATS_FN
+    if not _NATIVE_MONITOR_FNS_RESOLVED:
+        _NATIVE_START_MONITOR_FN = tvm.ffi.get_global_func("tl.handoff.start_monitor", allow_missing=True)
+        _NATIVE_STOP_MONITOR_FN = tvm.ffi.get_global_func("tl.handoff.stop_monitor", allow_missing=True)
+        _NATIVE_WARMUP_MONITOR_FN = tvm.ffi.get_global_func("tl.handoff.warmup_monitor", allow_missing=True)
+        _NATIVE_MONITOR_STATS_FN = tvm.ffi.get_global_func("tl.handoff.monitor_stats", allow_missing=True)
+        _NATIVE_MONITOR_FNS_RESOLVED = True
+    return (
+        _NATIVE_START_MONITOR_FN,
+        _NATIVE_STOP_MONITOR_FN,
+        _NATIVE_WARMUP_MONITOR_FN,
+        _NATIVE_MONITOR_STATS_FN,
+    )
+
+
 def has_native_handoff_monitor() -> bool:
     """Return True if the GIL-free C++ ``tl.handoff.start_monitor`` runtime is loaded."""
-    return (
-        tvm.ffi.get_global_func("tl.handoff.start_monitor", allow_missing=True) is not None
-        and tvm.ffi.get_global_func("tl.handoff.stop_monitor", allow_missing=True) is not None
-    )
+    start_fn, stop_fn, _, _ = _resolve_native_monitor_fns()
+    return start_fn is not None and stop_fn is not None
+
+
+def warmup_native_handoff_monitor(count: int = 1) -> int:
+    """Pre-spawn resident C++ monitor worker thread(s) and return idle count."""
+    _, _, warmup_fn, _ = _resolve_native_monitor_fns()
+    if warmup_fn is None:
+        return 0
+    return int(warmup_fn(int(count)))
+
+
+def get_native_monitor_stats() -> dict[str, int]:
+    """Return resident C++ monitor pool statistics (idle, active, spawns, reuses)."""
+    _, _, _, stats_fn = _resolve_native_monitor_fns()
+    if stats_fn is None:
+        return {"resident_idle": 0, "active_sessions": 0, "total_spawns": 0, "total_reuses": 0}
+    raw = stats_fn()
+    return {str(k): int(v) for k, v in raw.items()}
 
 
 def has_native_handoff_pool() -> bool:
@@ -394,8 +433,10 @@ class HandoffMonitorHandle:
         # Keep strong references to tensors whose raw data_ptr() is observed by C++.
         self._keepalive = (flag_tensor, progress_tensor, gpu_busy_flag, overlap_config, *keepalive_refs)
 
-        start_fn = tvm.ffi.get_global_func("tl.handoff.start_monitor", allow_missing=True) if policy.use_native_monitor else None
-        stop_fn = tvm.ffi.get_global_func("tl.handoff.stop_monitor", allow_missing=True) if policy.use_native_monitor else None
+        if policy.use_native_monitor:
+            start_fn, stop_fn, _, _ = _resolve_native_monitor_fns()
+        else:
+            start_fn, stop_fn = None, None
         self._stop_fn = stop_fn
 
         if start_fn is not None and stop_fn is not None:

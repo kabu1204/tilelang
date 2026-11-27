@@ -37,6 +37,7 @@ from .scheduler import (
     get_handoff_parallel_for_ptr,
     has_native_handoff_monitor,
     has_native_handoff_pool,
+    warmup_native_handoff_monitor,
 )
 from .transforms import (
     make_cpu_kloop_multicore_preemptible_prim_func,
@@ -272,6 +273,8 @@ class PreemptiveTileHandoffExecutor:
             self.vulkan_device.sync()
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         self._get_vk_ffi_func()
+        if has_native_handoff_monitor():
+            warmup_native_handoff_monitor()
         self._vulkan_warmed_up = True
         return elapsed_ms
 
@@ -1220,6 +1223,7 @@ class PreemptiveTileHandoffExecutor:
         start_device: Literal["cpu", "vulkan"] = "cpu",
         defer_sync: bool = False,
         trigger_reason_override: str | None = None,
+        update_gpu_ema: bool = True,
     ) -> HandoffResult:
         """Execute tiles ``[0, ...)`` on CPU until preempted or split, or directly on Vulkan."""
         import torch
@@ -1275,7 +1279,8 @@ class PreemptiveTileHandoffExecutor:
             )
             gpu_busy_now = gpu_busy or (gpu_busy_flag is not None and int(gpu_busy_flag[0].item()) != 0)
             if (
-                not deferred_vulkan_sync
+                update_gpu_ema
+                and not deferred_vulkan_sync
                 and policy is not None
                 and active_model is not None
                 and policy.enable_online_gpu_ema
@@ -1679,7 +1684,7 @@ class PreemptiveTileHandoffExecutor:
                 vk_copyback_ms = (t_cb1 - t_cb0) * 1000.0
 
             gpu_busy_now = gpu_busy or (gpu_busy_flag is not None and int(gpu_busy_flag[0].item()) != 0)
-            if policy is not None and active_model is not None and policy.enable_online_gpu_ema and not gpu_busy_now:
+            if update_gpu_ema and policy is not None and active_model is not None and policy.enable_online_gpu_ema and not gpu_busy_now:
                 done_steps = cpu_tiles * total_k_steps + completed_k
                 rem_frac = max(0.0, float(self.total_steps - done_steps)) / float(self.total_steps)
                 active_model.update_gpu_observation(rem_frac, vk_upload_ms + vk_kernel_ms + vk_copyback_ms)

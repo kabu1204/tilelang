@@ -9,6 +9,7 @@ Reproducible benchmark suite tracking the progression of single-source CPU -> Vu
 5. `bench_step5_multicore_handoff.py`: Multi-core CPU scaling (`1..P-cores`), outer-tile work-stealing handoff (`2048^3` UMA vs Staging), and multi-slot K-loop mid-tile preemption under P-core contention.
 6. `bench_step6_low_latency_handoff.py`: Sub-0.05ms high-precision timer accuracy, zero-work Vulkan PSO warmup vs cold spike, and GIL-free atomic-stop-bit overlapped GPU continuation.
 7. `bench_step7_pipeline_and_flashattn.py`: Multi-state FlashAttention K-loop continuation (`(acc_o, scores_max, logsum)`) and 17-op Transformer Block persistent UMA `HandoffPipeline` with cross-op sticky hysteresis and batched Vulkan submission.
+8. `bench_step8_llm_decode_and_resident_monitor.py`: Resident C++ monitor pool overhead/precision, `head_dim=64/128` GQA FlashAttention (`fp32`/`fp16`), long-context LLM Decode (`Sq=1, 8`, `Skv=4096, 16384`) + GEMV/Skinny GEMM, and 4-layer Transformer Decode & Prefill pipelines under real OS CPU background load (P50/P95/P99).
 
 ## Usage
 
@@ -21,6 +22,7 @@ python benchmark/handoff/bench_step4_adaptive_scheduler.py
 python benchmark/handoff/bench_step5_multicore_handoff.py
 python benchmark/handoff/bench_step6_low_latency_handoff.py
 python benchmark/handoff/bench_step7_pipeline_and_flashattn.py
+python benchmark/handoff/bench_step8_llm_decode_and_resident_monitor.py
 ```
 
 Set `TILELANG_DISABLE_CACHE=1` when benchmarking fresh IR/compiler changes.

@@ -10,7 +10,13 @@ from typing import Any, Literal
 
 from .analysis import _to_int_shape
 from .executor import HandoffResult, PreemptiveTileHandoffExecutor
-from .scheduler import AdaptiveHandoffPolicy, ExecutionMode, HandoffCostModel
+from .scheduler import (
+    AdaptiveHandoffPolicy,
+    ExecutionMode,
+    HandoffCostModel,
+    has_native_handoff_monitor,
+    warmup_native_handoff_monitor,
+)
 from .uma import UMABufferPair, alloc_uma_tensor_pair, sync_vulkan_uma
 
 DevicePreference = Literal["cpu", "gpu_sticky", "cpu_probe"]
@@ -92,6 +98,7 @@ class HandoffRuntime:
         gpu_degraded_threshold: float = 2.5,
         batch_vulkan_ops: bool = True,
         sticky_on_deadline: bool = False,
+        sticky_enter_slow_ops: int | None = None,
         clock: Callable[[], float] | None = None,
     ) -> None:
         if sticky_enter_slowdown <= 1.0:
@@ -115,6 +122,8 @@ class HandoffRuntime:
             raise ValueError(f"ema_alpha must be in (0, 1], got {ema_alpha}")
         if gpu_degraded_threshold < 1.0:
             raise ValueError(f"gpu_degraded_threshold must be >= 1.0, got {gpu_degraded_threshold}")
+        if sticky_enter_slow_ops is not None and sticky_enter_slow_ops < 1:
+            raise ValueError(f"sticky_enter_slow_ops must be >= 1 or None, got {sticky_enter_slow_ops}")
 
         self.policy = policy if policy is not None else AdaptiveHandoffPolicy()
         self.vulkan_device_id = int(vulkan_device_id)
@@ -129,12 +138,14 @@ class HandoffRuntime:
         self.gpu_degraded_threshold = float(gpu_degraded_threshold)
         self.batch_vulkan_ops = bool(batch_vulkan_ops)
         self.sticky_on_deadline = bool(sticky_on_deadline)
+        self.sticky_enter_slow_ops: int | None = int(sticky_enter_slow_ops) if sticky_enter_slow_ops is not None else None
         self._clock: Callable[[], float] = clock if clock is not None else time.perf_counter
 
         self.state: DevicePreference = "cpu"
         self.cpu_slowdown_ema: float = 1.0
         self.gpu_slowdown_ema: float = 1.0
         self._consecutive_preemptions: int = 0
+        self._consecutive_slow_ops: int = 0
         self._sticky_ops_done: int = 0
         self._sticky_enter_ts: float = 0.0
         self._backoff_level: int = 0
@@ -167,6 +178,7 @@ class HandoffRuntime:
         self.cpu_slowdown_ema = 1.0
         self.gpu_slowdown_ema = 1.0
         self._consecutive_preemptions = 0
+        self._consecutive_slow_ops = 0
         self._sticky_ops_done = 0
         self._sticky_enter_ts = 0.0
         self._backoff_level = 0
@@ -271,6 +283,7 @@ class HandoffRuntime:
                     self.state = "cpu"
                     self._sticky_ops_done = 0
                     self._healthy_probe_streak = 0
+                    self._consecutive_slow_ops = 0
             elif self.state == "gpu_sticky" and self._cooldown_ready_for_probe():
                 self.state = "cpu_probe"
 
@@ -304,6 +317,7 @@ class HandoffRuntime:
             else eff_policy
         )
 
+        had_pending_batch = self._pending_vulkan_sync
         want_defer = bool(defer_vulkan_sync and start_dev == "vulkan" and use_uma and self.batch_vulkan_ops)
         result = executor.run(
             *args,
@@ -318,6 +332,7 @@ class HandoffRuntime:
             start_device=start_dev,
             defer_sync=want_defer,
             trigger_reason_override=reason_override,
+            update_gpu_ema=not (start_dev == "vulkan" and had_pending_batch),
             **forward_kwargs,
         )
 
@@ -331,23 +346,26 @@ class HandoffRuntime:
         if start_dev == "vulkan":
             self._sticky_ops_done += 1
             self._total_gpu_sticky_ops += 1
-            if not result.deferred_vulkan_sync and active_model is not None and not gpu_busy_now:
+            if not result.deferred_vulkan_sync and not had_pending_batch and active_model is not None and not gpu_busy_now:
                 self.gpu_slowdown_ema = active_model.gpu_slowdown_ema
         else:
             congested_reasons = ("slowdown", "stall", "sla_violation") + (("deadline",) if self.sticky_on_deadline else ())
             preempted_for_congestion = result.preempted and result.trigger_reason in congested_reasons
 
             obs_cpu_slow: float | None = None
+            small_op_stalled = False
             if preempted_for_congestion:
                 obs_cpu_slow = max(float(result.peak_slowdown), self.sticky_enter_slowdown)
-            elif (
-                not result.preempted
-                and active_model is not None
-                and active_model.cpu_base_ms > 0.0
-                and result.trigger_reason != "bypass_small_op"
-                and not gpu_busy_now
-            ):
-                obs_cpu_slow = max(1.0, float(result.cpu_ms) / active_model.cpu_base_ms)
+            elif not result.preempted and active_model is not None and active_model.cpu_base_ms > 0.0 and not gpu_busy_now:
+                if result.trigger_reason != "bypass_small_op":
+                    obs_cpu_slow = max(1.0, float(result.cpu_ms) / active_model.cpu_base_ms)
+                elif self.sticky_enter_slow_ops is not None:
+                    stall_floor_ms = max(0.15, active_model.cpu_base_ms * self.sticky_enter_slowdown)
+                    if float(result.cpu_ms) >= stall_floor_ms:
+                        obs_cpu_slow = max(1.0, float(result.cpu_ms) / active_model.cpu_base_ms)
+                        small_op_stalled = True
+                    else:
+                        obs_cpu_slow = 1.0
 
             if obs_cpu_slow is not None:
                 self.cpu_slowdown_ema = max(
@@ -362,9 +380,11 @@ class HandoffRuntime:
                 self._total_preemptions += 1
 
             if state_before == "cpu_probe":
-                if result.trigger_reason == "bypass_small_op":
+                if result.trigger_reason == "bypass_small_op" and self.sticky_enter_slow_ops is None:
                     pass
-                elif preempted_for_congestion or (obs_cpu_slow is not None and obs_cpu_slow > self.sticky_exit_slowdown):
+                elif (
+                    preempted_for_congestion or small_op_stalled or (obs_cpu_slow is not None and obs_cpu_slow > self.sticky_exit_slowdown)
+                ):
                     self._backoff_level += 1
                     self._sticky_ops_done = 0
                     self._healthy_probe_streak = 0
@@ -375,16 +395,23 @@ class HandoffRuntime:
                         self.state = "cpu"
                 else:
                     self._healthy_probe_streak += 1
-                    if self._healthy_probe_streak >= self.recovery_confirm_probes:
+                    needed_probes = (
+                        max(self.recovery_confirm_probes, self.sticky_enter_slow_ops)
+                        if (result.trigger_reason == "bypass_small_op" and self.sticky_enter_slow_ops is not None)
+                        else self.recovery_confirm_probes
+                    )
+                    if self._healthy_probe_streak >= needed_probes:
                         self.state = "cpu"
                         self._backoff_level = 0
                         self._consecutive_preemptions = 0
+                        self._consecutive_slow_ops = 0
                         self._sticky_ops_done = 0
                         self._healthy_probe_streak = 0
                         self._total_recoveries += 1
             elif state_before == "cpu":
                 if preempted_for_congestion:
                     self._consecutive_preemptions += 1
+                    self._consecutive_slow_ops = 0
                     if (
                         self._consecutive_preemptions >= self.sticky_enter_preemptions
                         and not gpu_busy_now
@@ -395,9 +422,29 @@ class HandoffRuntime:
                         self._sticky_ops_done = 0
                         self._backoff_level = 0
                         self._healthy_probe_streak = 0
+                        self._consecutive_slow_ops = 0
                         self._sticky_enter_ts = self._clock()
-                elif not result.preempted and result.trigger_reason != "bypass_small_op":
-                    self._consecutive_preemptions = 0
+                elif not result.preempted and (result.trigger_reason != "bypass_small_op" or self.sticky_enter_slow_ops is not None):
+                    if result.trigger_reason != "bypass_small_op":
+                        self._consecutive_preemptions = 0
+                    if self.sticky_enter_slow_ops is not None and obs_cpu_slow is not None:
+                        if obs_cpu_slow >= self.sticky_enter_slowdown:
+                            self._consecutive_slow_ops += 1
+                            if (
+                                self._consecutive_slow_ops >= self.sticky_enter_slow_ops
+                                and self.cpu_slowdown_ema >= self.sticky_enter_slowdown
+                                and not gpu_busy_now
+                                and self.gpu_slowdown_ema < self.gpu_degraded_threshold
+                                and executor.vulkan_device.exist
+                            ):
+                                self.state = "gpu_sticky"
+                                self._sticky_ops_done = 0
+                                self._backoff_level = 0
+                                self._healthy_probe_streak = 0
+                                self._consecutive_slow_ops = 0
+                                self._sticky_enter_ts = self._clock()
+                        else:
+                            self._consecutive_slow_ops = 0
 
         return PipelineOpRecord(
             name=name,
@@ -549,7 +596,31 @@ class HandoffPipeline:
         self._staging_prepared = False
         return self
 
-    def _op_param_slots(self, op: PipelineOpSpec, slot_map: dict[str, Any]) -> dict[int, Any]:
+    @classmethod
+    def _resolve_op_scalar_overrides(
+        cls,
+        op: PipelineOpSpec,
+        global_scalars: dict[str, Any] | None,
+        op_scalars: dict[int | str, Any] | None,
+    ) -> dict[int, Any]:
+        ex = op.executor
+        resolved: dict[int, Any] = {}
+        if global_scalars:
+            for idx, param in enumerate(ex.orig_func.params):
+                if ex._orig_params[idx].is_scalar():
+                    pname = str(param.name)
+                    if pname in global_scalars:
+                        resolved[idx] = global_scalars[pname]
+        if op_scalars:
+            resolved.update(cls._normalize_scalars(ex, op_scalars))
+        return resolved
+
+    def _op_param_slots(
+        self,
+        op: PipelineOpSpec,
+        slot_map: dict[str, Any],
+        scalar_overrides: dict[int, Any] | None = None,
+    ) -> dict[int, Any]:
         ex = op.executor
         in_buf_indices = [idx for idx, kp in enumerate(ex._orig_params) if not kp.is_scalar() and idx not in ex._out_idx_set]
         out_indices = list(ex.grid_info.out_indices)
@@ -560,10 +631,18 @@ class HandoffPipeline:
             bindings[idx] = slot_map[tname]
         for idx, val in op.scalars.items():
             bindings[idx] = val
+        if scalar_overrides:
+            for idx, val in scalar_overrides.items():
+                bindings[idx] = val
         return bindings
 
-    def _op_call_args(self, op: PipelineOpSpec, slot_map: dict[str, Any]) -> list[Any]:
-        bindings = self._op_param_slots(op, slot_map)
+    def _op_call_args(
+        self,
+        op: PipelineOpSpec,
+        slot_map: dict[str, Any],
+        scalar_overrides: dict[int, Any] | None = None,
+    ) -> list[Any]:
+        bindings = self._op_param_slots(op, slot_map, scalar_overrides=scalar_overrides)
         return [bindings[idx] for idx in range(len(op.executor._orig_params))]
 
     @staticmethod
@@ -602,6 +681,9 @@ class HandoffPipeline:
             bindings = self._op_param_slots(op, self._uma_slots)
             op.executor.bind_uma(bindings, warmup_vulkan=warmup_vulkan)
 
+        if has_native_handoff_monitor():
+            warmup_native_handoff_monitor()
+
         self._uma_prepared = True
         return dict(self._uma_slots)
 
@@ -639,6 +721,9 @@ class HandoffPipeline:
                 call_args = self._op_call_args(op, self._cpu_slots)
                 op.executor.warmup_vulkan(*call_args, use_uma=False)
 
+        if has_native_handoff_monitor():
+            warmup_native_handoff_monitor()
+
         self._staging_prepared = True
         return dict(self._cpu_slots)
 
@@ -658,6 +743,7 @@ class HandoffPipeline:
         warmup: int = 1,
         runs: int = 2,
         num_cpu_threads: int | None = None,
+        scalars: dict[str, Any] | None = None,
     ) -> dict[str, HandoffCostModel]:
         """Calibrate every operator in the pipeline on its bound persistent buffers."""
         if self.use_uma:
@@ -671,7 +757,8 @@ class HandoffPipeline:
 
         models: dict[str, HandoffCostModel] = {}
         for op in self._ops:
-            call_args = self._op_call_args(op, slot_map)
+            scalar_overrides = self._resolve_op_scalar_overrides(op, scalars, None)
+            call_args = self._op_call_args(op, slot_map, scalar_overrides=scalar_overrides)
             models[op.name] = op.executor.calibrate(
                 *call_args,
                 use_uma=self.use_uma,
@@ -721,6 +808,7 @@ class HandoffPipeline:
         overlap_gpu: bool = True,
         policy: AdaptiveHandoffPolicy | None = None,
         op_overrides: dict[str, dict[str, Any]] | None = None,
+        scalars: dict[str, Any] | None = None,
     ) -> PipelineResult:
         """Execute all pipeline operators in sequence and return CPU-coherent outputs."""
         if not self._ops:
@@ -755,11 +843,13 @@ class HandoffPipeline:
             for idx, op in enumerate(self._ops):
                 ov = dict(overrides.get(op.name, {}))
                 op_policy = ov.pop("policy", policy if policy is not None else op.policy)
+                op_scalars = ov.pop("scalars", None)
+                scalar_overrides = self._resolve_op_scalar_overrides(op, scalars, op_scalars)
                 defer_sync = ov.pop(
                     "defer_vulkan_sync",
                     self._should_defer_sync_for_op(idx, gpu_busy_now=gpu_busy_now, op_overrides=overrides),
                 )
-                call_args = self._op_call_args(op, slot_map)
+                call_args = self._op_call_args(op, slot_map, scalar_overrides=scalar_overrides)
                 rec = self.runtime.run_op(
                     op.name,
                     op.executor,

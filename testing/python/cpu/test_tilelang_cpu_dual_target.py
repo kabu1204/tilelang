@@ -325,5 +325,120 @@ def test_single_source_rmsnorm_and_swiglu_cpu_and_vulkan():
         torch.testing.assert_close(swi_vk(G, U), swi_ref, rtol=1e-4, atol=1e-4)
 
 
+def test_single_source_flash_attention_gqa_d64_d128_and_decode_cpu_vulkan():
+    B, Hq, Hkv = 1, 8, 2
+    torch.manual_seed(0)
+
+    def _make_gqa_fa(Sq: int, Skv: int, D: int, bm: int, bn: int, is_causal: bool):
+        scale = (1.0 / D) ** 0.5 * 1.44269504
+
+        @T.prim_func
+        def fa(
+            Q: T.Tensor((B, Hq, Sq, D), "float16"),
+            K: T.Tensor((B, Hkv, Skv, D), "float16"),
+            V: T.Tensor((B, Hkv, Skv, D), "float16"),
+            O: T.Tensor((B, Hq, Sq, D), "float16"),
+        ):
+            with T.Kernel(T.ceildiv(Sq, bm), Hq, B, threads=64) as (bx, by, bz):
+                Q_s = T.alloc_shared((bm, D), "float16")
+                KV_s = T.alloc_shared((bn, D), "float16")
+                P_s = T.alloc_shared((bm, bn), "float16")
+                acc_s = T.alloc_fragment((bm, bn), "float32")
+                acc_o = T.alloc_fragment((bm, D), "float32")
+                scores_max = T.alloc_fragment((bm,), "float32")
+                scores_max_prev = T.alloc_fragment((bm,), "float32")
+                scores_scale = T.alloc_fragment((bm,), "float32")
+                scores_sum = T.alloc_fragment((bm,), "float32")
+                logsum = T.alloc_fragment((bm,), "float32")
+
+                T.copy(Q[bz, by, bx * bm : (bx + 1) * bm, :], Q_s)
+                T.fill(acc_o, 0)
+                T.fill(logsum, 0)
+                T.fill(scores_max, -T.infinity("float32"))
+
+                for k in T.Pipelined(T.ceildiv(Skv, bn), num_stages=0):
+                    T.copy(K[bz, by // (Hq // Hkv), k * bn : (k + 1) * bn, :], KV_s)
+                    T.clear(acc_s)
+                    T.gemm(Q_s, KV_s, acc_s, transpose_B=True)
+                    if is_causal:
+                        for i, j in T.Parallel(bm, bn):
+                            q_idx = bx * bm + i + (Skv - Sq)
+                            k_idx = k * bn + j
+                            acc_s[i, j] = T.if_then_else(q_idx >= k_idx, acc_s[i, j], -1e9)
+                    T.copy(scores_max, scores_max_prev)
+                    T.fill(scores_max, -T.infinity("float32"))
+                    T.reduce_max(acc_s, scores_max, dim=1, clear=False)
+                    for i in T.Parallel(bm):
+                        scores_max[i] = T.max(scores_max[i], scores_max_prev[i])
+                    for i in T.Parallel(bm):
+                        scores_scale[i] = T.exp2(scores_max_prev[i] * scale - scores_max[i] * scale)
+                    for i, j in T.Parallel(bm, bn):
+                        acc_s[i, j] = T.exp2(acc_s[i, j] * scale - scores_max[i] * scale)
+                    T.reduce_sum(acc_s, scores_sum, dim=1)
+                    for i in T.Parallel(bm):
+                        logsum[i] = logsum[i] * scores_scale[i] + scores_sum[i]
+                    for i, j in T.Parallel(bm, D):
+                        acc_o[i, j] *= scores_scale[i]
+                    T.copy(acc_s, P_s)
+                    T.copy(V[bz, by // (Hq // Hkv), k * bn : (k + 1) * bn, :], KV_s)
+                    T.gemm(P_s, KV_s, acc_o)
+
+                for i, j in T.Parallel(bm, D):
+                    acc_o[i, j] /= logsum[i]
+                T.copy(acc_o, O[bz, by, bx * bm : (bx + 1) * bm, :])
+
+        return fa
+
+    for Sq, Skv, D, bm, bn, causal in [
+        (64, 128, 64, 32, 32, True),
+        (64, 128, 128, 32, 32, True),
+        (1, 256, 128, 1, 64, False),
+    ]:
+        Q = torch.randn((B, Hq, Sq, D), dtype=torch.float16)
+        K = torch.randn((B, Hkv, Skv, D), dtype=torch.float16)
+        V = torch.randn((B, Hkv, Skv, D), dtype=torch.float16)
+        Kg = K.repeat_interleave(Hq // Hkv, dim=1)
+        Vg = V.repeat_interleave(Hq // Hkv, dim=1)
+        scores = torch.einsum("bhqd,bhkd->bhqk", Q.float(), Kg.float()) / (D**0.5)
+        if causal:
+            mask = torch.tril(torch.ones((Sq, Skv), dtype=torch.bool), diagonal=Skv - Sq)
+            scores = scores.masked_fill(~mask, float("-inf"))
+        ref = torch.einsum("bhqk,bhkd->bhqd", torch.softmax(scores, dim=-1), Vg.float()).half()
+
+        func = _make_gqa_fa(Sq, Skv, D, bm, bn, causal)
+        cpu_k = tilelang.compile(func, out_idx=[3], target="c", execution_backend="cython")
+        out_cpu = cpu_k(Q, K, V)
+        torch.testing.assert_close(out_cpu, ref, rtol=1e-2, atol=1e-2)
+        if _has_vulkan_runtime():
+            vk_k = tilelang.compile(func, out_idx=[3], target="vulkan", execution_backend="tvm_ffi")
+            out_vk = vk_k(Q, K, V)
+            torch.testing.assert_close(out_vk, ref, rtol=1e-2, atol=1e-2)
+
+    # Decode M=1 GEMV (fp16 -> fp32 -> fp16)
+    M, N, K_dim = 1, 128, 256
+
+    @T.prim_func
+    def decode_gemv(A: T.Tensor((M, K_dim), "float16"), W: T.Tensor((K_dim, N), "float16"), C: T.Tensor((M, N), "float16")):
+        with T.Kernel(T.ceildiv(N, 64), 1, threads=64) as (bx, by):
+            A_s = T.alloc_shared((M, 32), "float16")
+            W_s = T.alloc_shared((32, 64), "float16")
+            C_l = T.alloc_fragment((M, 64), "float32")
+            T.clear(C_l)
+            for ko in T.Pipelined(T.ceildiv(K_dim, 32), num_stages=0):
+                T.copy(A[by * M, ko * 32], A_s)
+                T.copy(W[ko * 32, bx * 64], W_s)
+                T.gemm(A_s, W_s, C_l)
+            T.copy(C_l, C[by * M, bx * 64])
+
+    A_gemv = torch.randn((M, K_dim), dtype=torch.float16) * 0.1
+    W_gemv = torch.randn((K_dim, N), dtype=torch.float16) * 0.1
+    gemv_ref = (A_gemv.float() @ W_gemv.float()).half()
+    gemv_cpu = tilelang.compile(decode_gemv, out_idx=[2], target="c", execution_backend="cython")
+    torch.testing.assert_close(gemv_cpu(A_gemv, W_gemv), gemv_ref, rtol=2e-2, atol=2e-2)
+    if _has_vulkan_runtime():
+        gemv_vk = tilelang.compile(decode_gemv, out_idx=[2], target="vulkan", execution_backend="tvm_ffi")
+        torch.testing.assert_close(gemv_vk(A_gemv, W_gemv), gemv_ref, rtol=2e-2, atol=2e-2)
+
+
 if __name__ == "__main__":
     tilelang.testing.main()

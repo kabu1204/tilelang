@@ -215,5 +215,158 @@ def test_vulkan_adapter_tensor_interop():
     np.testing.assert_allclose(vk_in.numpy(), np_ref)
 
 
+def _flash_attention_gqa_kernel(
+    B: int,
+    Hq: int,
+    Hkv: int,
+    Sq: int,
+    Skv: int,
+    D: int,
+    block_M: int,
+    block_N: int,
+    dtype: str,
+    is_causal: bool,
+    threads: int = 64,
+    reuse_kv_shared: bool = True,
+):
+    scale = (1.0 / D) ** 0.5 * 1.44269504
+    group = Hq // Hkv
+
+    @T.prim_func
+    def flashattn(
+        Q: T.Tensor((B, Hq, Sq, D), dtype),
+        K: T.Tensor((B, Hkv, Skv, D), dtype),
+        V: T.Tensor((B, Hkv, Skv, D), dtype),
+        O: T.Tensor((B, Hq, Sq, D), dtype),
+    ):
+        with T.Kernel(T.ceildiv(Sq, block_M), Hq, B, threads=threads) as (bx, by, bz):
+            Q_s = T.alloc_shared((block_M, D), dtype)
+            KV_s = T.alloc_shared((block_N, D), dtype)
+            V_s = KV_s if reuse_kv_shared else T.alloc_shared((block_N, D), dtype)
+            P_s = T.alloc_shared((block_M, block_N), dtype)
+            acc_s = T.alloc_fragment((block_M, block_N), T.float32)
+            acc_o = T.alloc_fragment((block_M, D), T.float32)
+            scores_max = T.alloc_fragment((block_M,), T.float32)
+            scores_max_prev = T.alloc_fragment((block_M,), T.float32)
+            scores_scale = T.alloc_fragment((block_M,), T.float32)
+            scores_sum = T.alloc_fragment((block_M,), T.float32)
+            logsum = T.alloc_fragment((block_M,), T.float32)
+
+            T.copy(Q[bz, by, bx * block_M : (bx + 1) * block_M, :], Q_s)
+            T.fill(acc_o, 0)
+            T.fill(logsum, 0)
+            T.fill(scores_max, -T.infinity(T.float32))
+
+            for k in T.Pipelined(T.ceildiv(Skv, block_N), num_stages=0):
+                T.copy(K[bz, by // group, k * block_N : (k + 1) * block_N, :], KV_s)
+                T.clear(acc_s)
+                T.gemm(Q_s, KV_s, acc_s, transpose_B=True)
+                if is_causal:
+                    for i, j in T.Parallel(block_M, block_N):
+                        q_idx = bx * block_M + i + (Skv - Sq)
+                        k_idx = k * block_N + j
+                        acc_s[i, j] = T.if_then_else(q_idx >= k_idx, acc_s[i, j], -1e9)
+                T.copy(scores_max, scores_max_prev)
+                T.fill(scores_max, -T.infinity(T.float32))
+                T.reduce_max(acc_s, scores_max, dim=1, clear=False)
+                for i in T.Parallel(block_M):
+                    scores_max[i] = T.max(scores_max[i], scores_max_prev[i])
+                for i in T.Parallel(block_M):
+                    scores_scale[i] = T.exp2(scores_max_prev[i] * scale - scores_max[i] * scale)
+                for i, j in T.Parallel(block_M, block_N):
+                    acc_s[i, j] = T.exp2(acc_s[i, j] * scale - scores_max[i] * scale)
+                T.reduce_sum(acc_s, scores_sum, dim=1)
+                for i in T.Parallel(block_M):
+                    logsum[i] = logsum[i] * scores_scale[i] + scores_sum[i]
+                for i, j in T.Parallel(block_M, D):
+                    acc_o[i, j] *= scores_scale[i]
+                T.copy(acc_s, P_s)
+                T.copy(V[bz, by // group, k * block_N : (k + 1) * block_N, :], V_s)
+                T.gemm(P_s, V_s, acc_o)
+
+            for i, j in T.Parallel(block_M, D):
+                acc_o[i, j] /= logsum[i]
+            T.copy(acc_o, O[bz, by, bx * block_M : (bx + 1) * block_M, :])
+
+    return flashattn
+
+
+def test_vulkan_gemm_tile2d_partition_invariance():
+    from tilelang.vulkan.op.gemm.gemm_fma import _tile2d_partition
+
+    for rows, threads in [(4, 64), (8, 64), (8, 128), (16, 64), (16, 128), (32, 32), (32, 64), (32, 128), (64, 64)]:
+        seen_grid = set()
+        for cols in (16, 32, 64, 128):
+            part = _tile2d_partition(rows, cols, threads)
+            assert part is not None
+            tm, tn, micro_m, micro_n, vec_n, reg_m, reg_rn = part
+            assert tm * tn == threads
+            assert rows % tm == 0 and cols % tn == 0
+            assert micro_m * tm == rows and micro_n * tn == cols
+            assert micro_n % vec_n == 0 and micro_m % reg_m == 0 and (micro_n // vec_n) % reg_rn == 0
+            seen_grid.add((tm, tn))
+        assert len(seen_grid) == 1, f"Inconsistent M-row partition across N for rows={rows}, threads={threads}: {seen_grid}"
+
+
+@requires_vulkan_codegen
+def test_vulkan_codegen_flash_attention_head_dim_64_128():
+    adreno_target = determine_target(_ADRENO_750_TARGET, return_object=True)
+    configs = [
+        (1, 8, 2, 64, 128, 64, 32, 32, "float32", True, 64, False),
+        (1, 8, 2, 64, 128, 64, 32, 32, "float16", False, 64, False),
+        (1, 8, 2, 64, 128, 128, 32, 32, "float16", True, 64, True),
+        (1, 8, 2, 32, 128, 128, 16, 32, "float32", True, 64, True),
+    ]
+    for target in (None, adreno_target):
+        for cfg in configs:
+            src = _lower_to_spirv(_flash_attention_gqa_kernel(*cfg), target=target)
+            assert "BufferBlock" not in src
+            assert "OpTypeVector %half 8" not in src
+
+
+@tilelang.testing.requires_vulkan
+@pytest.mark.parametrize(
+    ("Sq", "D", "block_M", "block_N", "dtype", "is_causal", "reuse_kv", "rtol", "atol"),
+    [
+        (64, 64, 32, 32, "float32", False, False, 1e-4, 1e-4),
+        (64, 64, 32, 32, "float32", True, False, 1e-4, 1e-4),
+        (64, 64, 32, 32, "float16", True, False, 1e-2, 1e-2),
+        (64, 128, 32, 32, "float16", False, True, 1e-2, 1e-2),
+        (64, 128, 32, 32, "float16", True, True, 1e-2, 1e-2),
+        (32, 128, 16, 32, "float32", True, True, 1e-4, 1e-4),
+    ],
+)
+def test_vulkan_execute_flash_attention_head_dim_64_128(
+    Sq: int,
+    D: int,
+    block_M: int,
+    block_N: int,
+    dtype: str,
+    is_causal: bool,
+    reuse_kv: bool,
+    rtol: float,
+    atol: float,
+):
+    B, Hq, Hkv, Skv = 1, 8, 2, 128
+    torch.manual_seed(0)
+    tdt = getattr(torch, dtype)
+    Q = torch.randn((B, Hq, Sq, D), dtype=tdt)
+    K = torch.randn((B, Hkv, Skv, D), dtype=tdt)
+    V = torch.randn((B, Hkv, Skv, D), dtype=tdt)
+
+    Kg = K.repeat_interleave(Hq // Hkv, dim=1)
+    Vg = V.repeat_interleave(Hq // Hkv, dim=1)
+    scores = torch.einsum("bhqd,bhkd->bhqk", Q.float(), Kg.float()) / (D**0.5)
+    if is_causal:
+        mask = torch.tril(torch.ones((Sq, Skv), dtype=torch.bool), diagonal=Skv - Sq)
+        scores = scores.masked_fill(~mask, float("-inf"))
+    ref = torch.einsum("bhqk,bhkd->bhqd", torch.softmax(scores, dim=-1), Vg.float()).to(tdt)
+
+    fn = _flash_attention_gqa_kernel(B, Hq, Hkv, Sq, Skv, D, block_M, block_N, dtype, is_causal, threads=64, reuse_kv_shared=reuse_kv)
+    kernel = tilelang.compile(fn, out_idx=[3], target="vulkan")
+    out = kernel(Q, K, V)
+    torch.testing.assert_close(out, ref, rtol=rtol, atol=atol)
+
+
 if __name__ == "__main__":
     tilelang.testing.main()

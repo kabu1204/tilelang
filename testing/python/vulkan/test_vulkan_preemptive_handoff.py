@@ -21,6 +21,7 @@ from tilelang.handoff import (
     alloc_uma_tensor_pair,
     compile_preemptive_tile_handoff,
     get_cpu_hardware_info,
+    get_native_monitor_stats,
     has_native_handoff_monitor,
     has_native_handoff_pool,
     inspect_kernel_grid,
@@ -32,6 +33,7 @@ from tilelang.handoff import (
     make_vulkan_offset_prim_func,
     query_vulkan_uma_support,
     sync_vulkan_uma,
+    warmup_native_handoff_monitor,
 )
 import tilelang.handoff.tile_handoff as tile_handoff_compat
 import tilelang.language as T
@@ -1594,6 +1596,800 @@ def test_handoff_pipeline_transformer_block_uma_and_staging(use_uma: bool):
     assert res_rec.num_cpu_only_ops == 17
     assert res_rec.final_runtime_state == "cpu"
     torch.testing.assert_close(res_rec.outputs["out_3d"], ref_out, rtol=1e-3, atol=1e-3)
+
+
+def _make_gqa_flash_attention_kernel(
+    B: int,
+    Hq: int,
+    Hkv: int,
+    Sq: int,
+    Skv: int,
+    D: int,
+    block_M: int = 32,
+    block_N: int = 32,
+    dtype: str = "float16",
+    is_causal: bool = True,
+    threads: int = 64,
+):
+    scale = (1.0 / D) ** 0.5 * 1.44269504
+    group = Hq // Hkv
+
+    @T.prim_func
+    def flashattn(
+        Q: T.Tensor((B, Hq, Sq, D), dtype),
+        K: T.Tensor((B, Hkv, Skv, D), dtype),
+        V: T.Tensor((B, Hkv, Skv, D), dtype),
+    ):
+        O = T.empty((B, Hq, Sq, D), dtype)
+        with T.Kernel(T.ceildiv(Sq, block_M), Hq, B, threads=threads) as (bx, by, bz):
+            Q_shared = T.alloc_shared((block_M, D), dtype)
+            KV_shared = T.alloc_shared((block_N, D), dtype)
+            P_shared = T.alloc_shared((block_M, block_N), dtype)
+            acc_s = T.alloc_fragment((block_M, block_N), "float32")
+            acc_o = T.alloc_fragment((block_M, D), "float32")
+            scores_max = T.alloc_fragment((block_M,), "float32")
+            scores_max_prev = T.alloc_fragment((block_M,), "float32")
+            scores_scale = T.alloc_fragment((block_M,), "float32")
+            scores_sum = T.alloc_fragment((block_M,), "float32")
+            logsum = T.alloc_fragment((block_M,), "float32")
+
+            T.copy(Q[bz, by, bx * block_M : (bx + 1) * block_M, :], Q_shared)
+            T.fill(acc_o, 0)
+            T.fill(logsum, 0)
+            T.fill(scores_max, -T.infinity("float32"))
+
+            for k in T.Pipelined(T.ceildiv(Skv, block_N), num_stages=0):
+                T.copy(K[bz, by // group, k * block_N : (k + 1) * block_N, :], KV_shared)
+                T.clear(acc_s)
+                T.gemm(Q_shared, KV_shared, acc_s, transpose_B=True)
+                if is_causal:
+                    for i, j in T.Parallel(block_M, block_N):
+                        q_idx = bx * block_M + i + (Skv - Sq)
+                        k_idx = k * block_N + j
+                        acc_s[i, j] = T.if_then_else(q_idx >= k_idx, acc_s[i, j], -1e9)
+
+                T.copy(scores_max, scores_max_prev)
+                T.fill(scores_max, -T.infinity("float32"))
+                T.reduce_max(acc_s, scores_max, dim=1, clear=False)
+                for i in T.Parallel(block_M):
+                    scores_max[i] = T.max(scores_max[i], scores_max_prev[i])
+                for i in T.Parallel(block_M):
+                    scores_scale[i] = T.exp2(scores_max_prev[i] * scale - scores_max[i] * scale)
+                for i, j in T.Parallel(block_M, block_N):
+                    acc_s[i, j] = T.exp2(acc_s[i, j] * scale - scores_max[i] * scale)
+                T.reduce_sum(acc_s, scores_sum, dim=1)
+                for i in T.Parallel(block_M):
+                    logsum[i] = logsum[i] * scores_scale[i] + scores_sum[i]
+                for i, j in T.Parallel(block_M, D):
+                    acc_o[i, j] *= scores_scale[i]
+
+                T.copy(acc_s, P_shared)
+                T.copy(V[bz, by // group, k * block_N : (k + 1) * block_N, :], KV_shared)
+                T.gemm(P_shared, KV_shared, acc_o)
+
+            for i, j in T.Parallel(block_M, D):
+                acc_o[i, j] /= logsum[i]
+            T.copy(acc_o, O[bz, by, bx * block_M : (bx + 1) * block_M, :])
+        return O
+
+    return flashattn
+
+
+def _make_decode_kv_attention_kernel(
+    B: int,
+    Hq: int,
+    Hkv: int,
+    Sq: int,
+    MaxSkv: int,
+    D: int,
+    block_M: int,
+    block_N: int,
+    dtype: str = "float16",
+    threads: int = 64,
+):
+    scale = (1.0 / D) ** 0.5 * 1.44269504
+    group = Hq // Hkv
+
+    @T.prim_func
+    def decode_attn(
+        Q: T.Tensor((B, Hq, Sq, D), dtype),
+        K_cache: T.Tensor((B, Hkv, MaxSkv, D), dtype),
+        V_cache: T.Tensor((B, Hkv, MaxSkv, D), dtype),
+        kv_len: T.int32,
+    ):
+        O = T.empty((B, Hq, Sq, D), dtype)
+        with T.Kernel(T.ceildiv(Sq, block_M), Hq, B, threads=threads) as (bx, by, bz):
+            Q_shared = T.alloc_shared((block_M, D), dtype)
+            KV_shared = T.alloc_shared((block_N, D), dtype)
+            P_shared = T.alloc_shared((block_M, block_N), dtype)
+            acc_s = T.alloc_fragment((block_M, block_N), "float32")
+            acc_o = T.alloc_fragment((block_M, D), "float32")
+            scores_max = T.alloc_fragment((block_M,), "float32")
+            scores_max_prev = T.alloc_fragment((block_M,), "float32")
+            scores_scale = T.alloc_fragment((block_M,), "float32")
+            scores_sum = T.alloc_fragment((block_M,), "float32")
+            logsum = T.alloc_fragment((block_M,), "float32")
+
+            T.copy(Q[bz, by, bx * block_M : (bx + 1) * block_M, :], Q_shared)
+            T.fill(acc_o, 0)
+            T.fill(logsum, 0)
+            T.fill(scores_max, -T.infinity("float32"))
+
+            for k in T.Pipelined(T.ceildiv(MaxSkv, block_N), num_stages=0):
+                T.copy(K_cache[bz, by // group, k * block_N : (k + 1) * block_N, :], KV_shared)
+                T.clear(acc_s)
+                T.gemm(Q_shared, KV_shared, acc_s, transpose_B=True)
+                for i, j in T.Parallel(block_M, block_N):
+                    q_pos = kv_len - Sq + bx * block_M + i
+                    k_idx = k * block_N + j
+                    acc_s[i, j] = T.if_then_else(k_idx <= q_pos, acc_s[i, j], -1e9)
+
+                T.copy(scores_max, scores_max_prev)
+                T.fill(scores_max, -T.infinity("float32"))
+                T.reduce_max(acc_s, scores_max, dim=1, clear=False)
+                for i in T.Parallel(block_M):
+                    scores_max[i] = T.max(scores_max[i], scores_max_prev[i])
+                for i in T.Parallel(block_M):
+                    scores_scale[i] = T.exp2(scores_max_prev[i] * scale - scores_max[i] * scale)
+                for i, j in T.Parallel(block_M, block_N):
+                    acc_s[i, j] = T.exp2(acc_s[i, j] * scale - scores_max[i] * scale)
+                T.reduce_sum(acc_s, scores_sum, dim=1)
+                for i in T.Parallel(block_M):
+                    logsum[i] = logsum[i] * scores_scale[i] + scores_sum[i]
+                for i, j in T.Parallel(block_M, D):
+                    acc_o[i, j] *= scores_scale[i]
+
+                T.copy(acc_s, P_shared)
+                T.copy(V_cache[bz, by // group, k * block_N : (k + 1) * block_N, :], KV_shared)
+                T.gemm(P_shared, KV_shared, acc_o)
+
+            for i, j in T.Parallel(block_M, D):
+                acc_o[i, j] /= logsum[i]
+            T.copy(acc_o, O[bz, by, bx * block_M : (bx + 1) * block_M, :])
+        return O
+
+    return decode_attn
+
+
+def _make_kv_append_kernel(B: int, Hkv: int, Sq: int, MaxSkv: int, D: int, dtype: str = "float16", threads: int = 64):
+    @T.prim_func
+    def kv_append(
+        K_new: T.Tensor((B, Hkv, Sq, D), dtype),
+        V_new: T.Tensor((B, Hkv, Sq, D), dtype),
+        K_cache: T.Tensor((B, Hkv, MaxSkv, D), dtype),
+        V_cache: T.Tensor((B, Hkv, MaxSkv, D), dtype),
+        kv_pos: T.int32,
+    ):
+        with T.Kernel(Sq, Hkv, B, threads=threads) as (bx, by, bz):
+            for j in T.Parallel(D):
+                K_cache[bz, by, kv_pos + bx, j] = K_new[bz, by, bx, j]
+                V_cache[bz, by, kv_pos + bx, j] = V_new[bz, by, bx, j]
+
+    return kv_append
+
+
+def test_resident_cpp_monitor_reuse_and_concurrency():
+    assert has_native_handoff_monitor() is True
+    warmup_native_handoff_monitor(1)
+    s0 = get_native_monitor_stats()
+    assert s0["resident_idle"] >= 1
+    assert s0["active_sessions"] == 0
+
+    flag = torch.zeros((1,), dtype=torch.int32, device="cpu")
+    policy = AdaptiveHandoffPolicy(mode="deadline", deadline_ms=50.0, use_native_monitor=True)
+    for _ in range(50):
+        flag[0] = 0
+        h = HandoffMonitorHandle(
+            flag_tensor=flag,
+            progress_tensor=None,
+            gpu_busy_flag=None,
+            policy=policy,
+            cost_model=None,
+            total_steps=1,
+            progress_stride=1,
+        )
+        tel = h.stop()
+        assert tel.triggered is False
+
+    s1 = get_native_monitor_stats()
+    assert s1["total_spawns"] == s0["total_spawns"]
+    assert s1["total_reuses"] >= s0["total_reuses"] + 50
+    assert s1["active_sessions"] == 0
+    assert s1["resident_idle"] >= 1
+
+    # Concurrent overlapping monitor sessions
+    flag_a = torch.zeros((1,), dtype=torch.int32, device="cpu")
+    flag_b = torch.zeros((1,), dtype=torch.int32, device="cpu")
+    ha = HandoffMonitorHandle(
+        flag_tensor=flag_a,
+        progress_tensor=None,
+        gpu_busy_flag=None,
+        policy=AdaptiveHandoffPolicy(mode="deadline", deadline_ms=1.0, use_native_monitor=True),
+        cost_model=None,
+        total_steps=1,
+        progress_stride=1,
+    )
+    hb = HandoffMonitorHandle(
+        flag_tensor=flag_b,
+        progress_tensor=None,
+        gpu_busy_flag=None,
+        policy=AdaptiveHandoffPolicy(mode="deadline", deadline_ms=2.0, use_native_monitor=True),
+        cost_model=None,
+        total_steps=1,
+        progress_stride=1,
+    )
+    while int(flag_a[0].item()) == 0 or int(flag_b[0].item()) == 0:
+        time.sleep(0.0002)
+    tel_a = ha.stop()
+    tel_b = hb.stop()
+    assert tel_a.triggered and tel_a.trigger_reason == "deadline"
+    assert tel_b.triggered and tel_b.trigger_reason == "deadline"
+    assert get_native_monitor_stats()["active_sessions"] == 0
+
+    # Deadline precision with resident worker
+    fire_times = []
+    for _ in range(5):
+        flag[0] = 0
+        h = HandoffMonitorHandle(
+            flag_tensor=flag,
+            progress_tensor=None,
+            gpu_busy_flag=None,
+            policy=AdaptiveHandoffPolicy(mode="deadline", deadline_ms=1.0, use_native_monitor=True),
+            cost_model=None,
+            total_steps=1,
+            progress_stride=1,
+        )
+        while int(flag[0].item()) == 0:
+            pass
+        fire_times.append(h.stop().trigger_time_ms)
+    med_ms = statistics.median(fire_times)
+    assert 0.85 <= med_ms <= 1.6, f"Unexpected resident deadline median {med_ms:.3f} ms"
+
+
+@tilelang.testing.requires_vulkan
+@pytest.mark.parametrize(
+    ("D", "block_M", "block_N", "dtype", "rtol", "atol"),
+    [
+        (64, 32, 32, "float32", 1e-4, 1e-4),
+        (64, 32, 32, "float16", 2e-2, 2e-2),
+        (128, 32, 32, "float16", 2e-2, 2e-2),
+    ],
+)
+def test_flash_attention_gqa_head_dim_64_128_kloop_handoff(
+    D: int,
+    block_M: int,
+    block_N: int,
+    dtype: str,
+    rtol: float,
+    atol: float,
+):
+    B, Hq, Hkv, Sq, Skv = 1, 8, 2, 64, 192
+    torch.manual_seed(0)
+    tdt = getattr(torch, dtype)
+    Q = torch.randn((B, Hq, Sq, D), dtype=tdt)
+    K = torch.randn((B, Hkv, Skv, D), dtype=tdt)
+    V = torch.randn((B, Hkv, Skv, D), dtype=tdt)
+
+    Kg = K.repeat_interleave(Hq // Hkv, dim=1)
+    Vg = V.repeat_interleave(Hq // Hkv, dim=1)
+    scores = torch.einsum("bhqd,bhkd->bhqk", Q.float(), Kg.float()) / math.sqrt(D)
+    mask = torch.tril(torch.ones((Sq, Skv), dtype=torch.bool), diagonal=Skv - Sq)
+    ref = torch.einsum("bhqk,bhkd->bhqd", torch.softmax(scores.masked_fill(~mask, float("-inf")), dim=-1), Vg.float()).to(tdt)
+
+    fa = _make_gqa_flash_attention_kernel(B, Hq, Hkv, Sq, Skv, D, block_M=block_M, block_N=block_N, dtype=dtype, is_causal=True)
+    for num_threads in (1, 4):
+        ex = compile_preemptive_tile_handoff(fa, enable_kloop_handoff=True, num_cpu_threads=num_threads)
+        uma_args = ex.prepare_uma(Q, K, V)
+        total_tiles = ex.grid_info.total_tiles
+        assert total_tiles == 16
+        for use_uma in (False, True):
+            args = uma_args if use_uma else (Q, K, V)
+            for ts, ks in [(0, 0), (1, 3), (4, 1), (total_tiles, 0)]:
+                res = ex.run(*args, tile_split=ts, k_split=ks, use_uma=use_uma)
+                assert res.cpu_tiles == ts
+                assert res.completed_k == ks
+                assert res.gpu_tiles == total_tiles - ts
+                assert res.partial_tiles_resumed == (1 if ks > 0 else 0)
+                torch.testing.assert_close(res.output, ref, rtol=rtol, atol=atol)
+
+    # Live timer preemption on long sequence
+    Skv_long = 2048
+    Kl = torch.randn((B, Hkv, Skv_long, D), dtype=tdt)
+    Vl = torch.randn((B, Hkv, Skv_long, D), dtype=tdt)
+    Klg = Kl.repeat_interleave(Hq // Hkv, dim=1)
+    Vlg = Vl.repeat_interleave(Hq // Hkv, dim=1)
+    scores_l = torch.einsum("bhqd,bhkd->bhqk", Q.float(), Klg.float()) / math.sqrt(D)
+    mask_l = torch.tril(torch.ones((Sq, Skv_long), dtype=torch.bool), diagonal=Skv_long - Sq)
+    ref_l = torch.einsum("bhqk,bhkd->bhqd", torch.softmax(scores_l.masked_fill(~mask_l, float("-inf")), dim=-1), Vlg.float()).to(tdt)
+
+    fa_long = _make_gqa_flash_attention_kernel(B, Hq, Hkv, Sq, Skv_long, D, block_M=block_M, block_N=block_N, dtype=dtype, is_causal=True)
+    ex_long = compile_preemptive_tile_handoff(fa_long, enable_kloop_handoff=True, num_cpu_threads=4, k_check_stride=1, progress_stride=1)
+    uma_l = ex_long.prepare_uma(Q, Kl, Vl)
+    res_live = ex_long.run(*uma_l, preempt_after_ms=0.4, use_uma=True)
+    assert res_live.preempted is True
+    assert res_live.cpu_tiles + res_live.gpu_tiles == ex_long.grid_info.total_tiles
+    torch.testing.assert_close(res_live.output, ref_l, rtol=rtol, atol=atol)
+
+
+@tilelang.testing.requires_vulkan
+def test_llm_decode_attention_gemv_and_kv_cache_handoff():
+    B, Hq, Hkv = 1, 8, 2
+    torch.manual_seed(0)
+
+    # 1. Decode Attention Sq=1 with non-block-aligned dynamic kv_len=400 inside MaxSkv=512 (D=128, fp16)
+    Sq1, MaxSkv1, kv_len1, D1 = 1, 512, 400, 128
+    Q1 = torch.randn((B, Hq, Sq1, D1), dtype=torch.float16)
+    K1 = torch.randn((B, Hkv, MaxSkv1, D1), dtype=torch.float16)
+    V1 = torch.randn((B, Hkv, MaxSkv1, D1), dtype=torch.float16)
+    K1g = K1[:, :, :kv_len1, :].repeat_interleave(Hq // Hkv, dim=1)
+    V1g = V1[:, :, :kv_len1, :].repeat_interleave(Hq // Hkv, dim=1)
+    sc1 = torch.einsum("bhqd,bhkd->bhqk", Q1.float(), K1g.float()) / math.sqrt(D1)
+    ref1 = torch.einsum("bhqk,bhkd->bhqd", torch.softmax(sc1, dim=-1), V1g.float()).half()
+
+    dec1 = _make_decode_kv_attention_kernel(B, Hq, Hkv, Sq1, MaxSkv1, D1, block_M=1, block_N=64, dtype="float16")
+    ex1 = compile_preemptive_tile_handoff(dec1, enable_kloop_handoff=True, num_cpu_threads=4)
+    uma1 = ex1.prepare_uma(Q1, K1, V1, kv_len1)
+    for use_uma in (False, True):
+        args = uma1 if use_uma else (Q1, K1, V1, kv_len1)
+        for ts, ks in [(0, 0), (1, 3), (8, 0)]:
+            res = ex1.run(*args, tile_split=ts, k_split=ks, use_uma=use_uma)
+            torch.testing.assert_close(res.output, ref1, rtol=2e-2, atol=2e-2)
+
+    # Live preemption at Skv=4096
+    MaxSkv_long, kv_len_long = 4096, 3500
+    Kl = torch.randn((B, Hkv, MaxSkv_long, D1), dtype=torch.float16)
+    Vl = torch.randn((B, Hkv, MaxSkv_long, D1), dtype=torch.float16)
+    Klg = Kl[:, :, :kv_len_long, :].repeat_interleave(Hq // Hkv, dim=1)
+    Vlg = Vl[:, :, :kv_len_long, :].repeat_interleave(Hq // Hkv, dim=1)
+    scl = torch.einsum("bhqd,bhkd->bhqk", Q1.float(), Klg.float()) / math.sqrt(D1)
+    refl = torch.einsum("bhqk,bhkd->bhqd", torch.softmax(scl, dim=-1), Vlg.float()).half()
+
+    dec_long = _make_decode_kv_attention_kernel(B, Hq, Hkv, Sq1, MaxSkv_long, D1, block_M=1, block_N=64, dtype="float16")
+    ex_long = compile_preemptive_tile_handoff(dec_long, enable_kloop_handoff=True, num_cpu_threads=4, k_check_stride=1, progress_stride=1)
+    uma_l = ex_long.prepare_uma(Q1, Kl, Vl, kv_len_long)
+    res_l = ex_long.run(*uma_l, preempt_after_ms=0.2, use_uma=True)
+    assert res_l.preempted is True
+    torch.testing.assert_close(res_l.output, refl, rtol=2e-2, atol=2e-2)
+
+    # 2. Speculative / multi-token Decode Sq=8 with causal mask and dynamic kv_len=400 (D=64, fp16)
+    Sq8, D8 = 8, 64
+    Q8 = torch.randn((B, Hq, Sq8, D8), dtype=torch.float16)
+    K8 = torch.randn((B, Hkv, MaxSkv1, D8), dtype=torch.float16)
+    V8 = torch.randn((B, Hkv, MaxSkv1, D8), dtype=torch.float16)
+    K8g = K8[:, :, :kv_len1, :].repeat_interleave(Hq // Hkv, dim=1)
+    V8g = V8[:, :, :kv_len1, :].repeat_interleave(Hq // Hkv, dim=1)
+    sc8 = torch.einsum("bhqd,bhkd->bhqk", Q8.float(), K8g.float()) / math.sqrt(D8)
+    mask8 = torch.tril(torch.ones((Sq8, kv_len1), dtype=torch.bool), diagonal=kv_len1 - Sq8)
+    ref8 = torch.einsum("bhqk,bhkd->bhqd", torch.softmax(sc8.masked_fill(~mask8, float("-inf")), dim=-1), V8g.float()).half()
+
+    dec8 = _make_decode_kv_attention_kernel(B, Hq, Hkv, Sq8, MaxSkv1, D8, block_M=8, block_N=32, dtype="float16")
+    ex8 = compile_preemptive_tile_handoff(dec8, enable_kloop_handoff=True, num_cpu_threads=4)
+    uma8 = ex8.prepare_uma(Q8, K8, V8, kv_len1)
+    for use_uma in (False, True):
+        args = uma8 if use_uma else (Q8, K8, V8, kv_len1)
+        for ts, ks in [(0, 0), (1, 5), (8, 0)]:
+            res = ex8.run(*args, tile_split=ts, k_split=ks, use_uma=use_uma)
+            torch.testing.assert_close(res.output, ref8, rtol=2e-2, atol=2e-2)
+
+    # 3. Decode GEMV (M=1) & Skinny GEMM (M=8) fp16 K-loop handoff
+    def _make_skinny_gemm(m_dim: int, n_dim: int, k_dim: int):
+        @T.prim_func
+        def skinny_gemm(A: T.Tensor((m_dim, k_dim), "float16"), W: T.Tensor((k_dim, n_dim), "float16")):
+            C = T.empty((m_dim, n_dim), "float16")
+            with T.Kernel(T.ceildiv(n_dim, 64), 1, threads=64) as (bx, by):
+                A_s = T.alloc_shared((m_dim, 32), "float16")
+                W_s = T.alloc_shared((32, 64), "float16")
+                C_l = T.alloc_fragment((m_dim, 64), "float32")
+                T.clear(C_l)
+                for ko in T.Pipelined(T.ceildiv(k_dim, 32), num_stages=0):
+                    T.copy(A[by * m_dim, ko * 32], A_s)
+                    T.copy(W[ko * 32, bx * 64], W_s)
+                    T.gemm(A_s, W_s, C_l)
+                T.copy(C_l, C[by * m_dim, bx * 64])
+            return C
+
+        return skinny_gemm
+
+    for M_dim in (1, 8):
+        N_dim, K_dim = 512, 1024
+        A_g = torch.randn((M_dim, K_dim), dtype=torch.float16) * 0.1
+        W_g = torch.randn((K_dim, N_dim), dtype=torch.float16) * 0.1
+        ref_g = (A_g.float() @ W_g.float()).half()
+
+        ex_g = compile_preemptive_tile_handoff(_make_skinny_gemm(M_dim, N_dim, K_dim), enable_kloop_handoff=True, num_cpu_threads=4)
+        uma_g = ex_g.prepare_uma(A_g, W_g)
+        for use_uma in (False, True):
+            args = uma_g if use_uma else (A_g, W_g)
+            for ts, ks in [(0, 0), (1, 8), (8, 0)]:
+                res = ex_g.run(*args, tile_split=ts, k_split=ks, use_uma=use_uma)
+                torch.testing.assert_close(res.output, ref_g, rtol=2e-2, atol=2e-2)
+
+
+@tilelang.testing.requires_vulkan
+def test_autoregressive_decode_kv_cache_pipeline():
+    B, Hq, Hkv, Sq, MaxSkv, D = 1, 4, 2, 1, 128, 64
+    q_hidden = Hq * D
+    kv_hidden = Hkv * D
+    mlp_dim = 128
+    prefill_len = 16
+    torch.manual_seed(0)
+
+    def _make_gemm_f16(m: int, n: int, k: int, bm: int = 1, bn: int = 64, bk: int = 32):
+        @T.prim_func
+        def gemm(A: T.Tensor((m, k), "float16"), W: T.Tensor((k, n), "float16")):
+            C = T.empty((m, n), "float16")
+            with T.Kernel(T.ceildiv(n, bn), T.ceildiv(m, bm), threads=64) as (bx, by):
+                A_s = T.alloc_shared((bm, bk), "float16")
+                W_s = T.alloc_shared((bk, bn), "float16")
+                C_l = T.alloc_fragment((bm, bn), "float32")
+                T.clear(C_l)
+                for ko in T.Pipelined(T.ceildiv(k, bk), num_stages=0):
+                    T.copy(A[by * bm, ko * bk], A_s)
+                    T.copy(W[ko * bk, bx * bn], W_s)
+                    T.gemm(A_s, W_s, C_l)
+                T.copy(C_l, C[by * bm, bx * bn])
+            return C
+
+        return gemm
+
+    def _make_rmsnorm_f16(M: int, dim: int):
+        @T.prim_func
+        def rmsnorm(X: T.Tensor((M, dim), "float16"), W: T.Tensor((dim,), "float16")):
+            Y = T.empty((M, dim), "float16")
+            with T.Kernel(M, threads=64) as (bx,):
+                x_f = T.alloc_fragment((1, dim), "float32")
+                sq_f = T.alloc_fragment((1, dim), "float32")
+                sum_f = T.alloc_fragment((1,), "float32")
+                w_s = T.alloc_shared((dim,), "float16")
+                T.copy(X[bx : bx + 1, :], x_f)
+                T.copy(W, w_s)
+                for i, j in T.Parallel(1, dim):
+                    sq_f[i, j] = x_f[i, j] * x_f[i, j]
+                T.reduce_sum(sq_f, sum_f, dim=1)
+                for i, j in T.Parallel(1, dim):
+                    x_f[i, j] = x_f[i, j] * T.rsqrt(sum_f[i] / float(dim) + 1e-6) * T.cast(w_s[j], "float32")
+                T.copy(x_f, Y[bx : bx + 1, :])
+            return Y
+
+        return rmsnorm
+
+    def _make_swiglu_f16(M: int, dim: int):
+        @T.prim_func
+        def swiglu(Gate: T.Tensor((M, dim), "float16"), Up: T.Tensor((M, dim), "float16")):
+            Out = T.empty((M, dim), "float16")
+            with T.Kernel(M, threads=64) as (bx,):
+                g_f = T.alloc_fragment((1, dim), "float32")
+                u_f = T.alloc_fragment((1, dim), "float32")
+                T.copy(Gate[bx : bx + 1, :], g_f)
+                T.copy(Up[bx : bx + 1, :], u_f)
+                for i, j in T.Parallel(1, dim):
+                    g = g_f[i, j]
+                    g_f[i, j] = (g / (1.0 + T.exp(-g))) * u_f[i, j]
+                T.copy(g_f, Out[bx : bx + 1, :])
+            return Out
+
+        return swiglu
+
+    def _make_res_add_f16(M: int, dim: int):
+        @T.prim_func
+        def res_add(A: T.Tensor((M, dim), "float16"), B_in: T.Tensor((M, dim), "float16")):
+            C = T.empty((M, dim), "float16")
+            with T.Kernel(M, threads=64) as (bx,):
+                for j in T.Parallel(dim):
+                    C[bx, j] = A[bx, j] + B_in[bx, j]
+            return C
+
+        return res_add
+
+    def _make_split_heads_f16(H: int):
+        @T.prim_func
+        def split_heads(X: T.Tensor((1, H * D), "float16")):
+            Y = T.empty((1, H, 1, D), "float16")
+            with T.Kernel(1, H, 1, threads=64) as (bx, by, bz):
+                for j in T.Parallel(D):
+                    Y[bz, by, bx, j] = X[0, by * D + j]
+            return Y
+
+        return split_heads
+
+    def _make_merge_heads_f16(H: int):
+        @T.prim_func
+        def merge_heads(X: T.Tensor((1, H, 1, D), "float16")):
+            Y = T.empty((1, H * D), "float16")
+            with T.Kernel(1, threads=64) as (bx,):
+                for h in T.serial(H):
+                    for j in T.Parallel(D):
+                        Y[bx, h * D + j] = X[0, h, 0, j]
+            return Y
+
+        return merge_heads
+
+    now_sec = [0.0]
+    runtime = HandoffRuntime(
+        policy=AdaptiveHandoffPolicy(
+            mode="slowdown",
+            slowdown_threshold=1.5,
+            consecutive_slow_polls=2,
+            warmup_observe_ms=0.5,
+            min_cpu_ms_for_handoff=0.0,
+        ),
+        sticky_enter_slowdown=12.0,
+        sticky_exit_slowdown=10.0,
+        sticky_enter_preemptions=1,
+        min_sticky_ops=4,
+        sticky_cooldown_ms=20.0,
+        batch_vulkan_ops=True,
+        sticky_on_deadline=True,
+        clock=lambda: now_sec[0],
+    )
+    pipe = HandoffPipeline(runtime=runtime, use_uma=True)
+    pipe.add_op(
+        "rmsnorm1", compile_preemptive_tile_handoff(_make_rmsnorm_f16(1, q_hidden), num_cpu_threads=1), ["x_flat", "w_norm1"], ["n1"]
+    )
+    pipe.add_op(
+        "q_proj", compile_preemptive_tile_handoff(_make_gemm_f16(1, q_hidden, q_hidden), num_cpu_threads=4), ["n1", "wq"], ["q_flat"]
+    )
+    pipe.add_op(
+        "k_proj", compile_preemptive_tile_handoff(_make_gemm_f16(1, kv_hidden, q_hidden), num_cpu_threads=2), ["n1", "wk"], ["k_flat"]
+    )
+    pipe.add_op(
+        "v_proj", compile_preemptive_tile_handoff(_make_gemm_f16(1, kv_hidden, q_hidden), num_cpu_threads=2), ["n1", "wv"], ["v_flat"]
+    )
+    pipe.add_op("split_q", compile_preemptive_tile_handoff(_make_split_heads_f16(Hq), num_cpu_threads=4), ["q_flat"], ["q_4d"])
+    pipe.add_op("split_k", compile_preemptive_tile_handoff(_make_split_heads_f16(Hkv), num_cpu_threads=2), ["k_flat"], ["k_new"])
+    pipe.add_op("split_v", compile_preemptive_tile_handoff(_make_split_heads_f16(Hkv), num_cpu_threads=2), ["v_flat"], ["v_new"])
+    pipe.add_op(
+        "kv_append",
+        compile_preemptive_tile_handoff(_make_kv_append_kernel(B, Hkv, Sq, MaxSkv, D), num_cpu_threads=2),
+        ["k_new", "v_new"],
+        ["k_cache", "v_cache"],
+    )
+    pipe.add_op(
+        "decode_attn",
+        compile_preemptive_tile_handoff(
+            _make_decode_kv_attention_kernel(B, Hq, Hkv, Sq, MaxSkv, D, block_M=1, block_N=64, dtype="float16"),
+            enable_kloop_handoff=True,
+            num_cpu_threads=4,
+        ),
+        ["q_4d", "k_cache", "v_cache"],
+        ["attn_4d"],
+    )
+    pipe.add_op("merge_heads", compile_preemptive_tile_handoff(_make_merge_heads_f16(Hq), num_cpu_threads=1), ["attn_4d"], ["attn_flat"])
+    pipe.add_op(
+        "o_proj", compile_preemptive_tile_handoff(_make_gemm_f16(1, q_hidden, q_hidden), num_cpu_threads=4), ["attn_flat", "wo"], ["o_flat"]
+    )
+    pipe.add_op("res1", compile_preemptive_tile_handoff(_make_res_add_f16(1, q_hidden), num_cpu_threads=1), ["x_flat", "o_flat"], ["h1"])
+    pipe.add_op("rmsnorm2", compile_preemptive_tile_handoff(_make_rmsnorm_f16(1, q_hidden), num_cpu_threads=1), ["h1", "w_norm2"], ["n2"])
+    pipe.add_op(
+        "gate_proj", compile_preemptive_tile_handoff(_make_gemm_f16(1, mlp_dim, q_hidden), num_cpu_threads=2), ["n2", "w_gate"], ["gate_h"]
+    )
+    pipe.add_op(
+        "up_proj", compile_preemptive_tile_handoff(_make_gemm_f16(1, mlp_dim, q_hidden), num_cpu_threads=2), ["n2", "w_up"], ["up_h"]
+    )
+    pipe.add_op("swiglu", compile_preemptive_tile_handoff(_make_swiglu_f16(1, mlp_dim), num_cpu_threads=1), ["gate_h", "up_h"], ["mlp_act"])
+    pipe.add_op(
+        "down_proj",
+        compile_preemptive_tile_handoff(_make_gemm_f16(1, q_hidden, mlp_dim), num_cpu_threads=4),
+        ["mlp_act", "w_down"],
+        ["mlp_out"],
+    )
+    pipe.add_op("res2", compile_preemptive_tile_handoff(_make_res_add_f16(1, q_hidden), num_cpu_threads=1), ["h1", "mlp_out"], ["out_flat"])
+    pipe.alias("x_3d", "x_flat", (1, 1, q_hidden))
+    pipe.alias("out_3d", "out_flat", (1, 1, q_hidden))
+
+    weights = {
+        "w_norm1": torch.randn((q_hidden,), dtype=torch.float16),
+        "w_norm2": torch.randn((q_hidden,), dtype=torch.float16),
+        "wq": (torch.randn((q_hidden, q_hidden), dtype=torch.float32) * (1.0 / math.sqrt(q_hidden))).half(),
+        "wk": (torch.randn((q_hidden, kv_hidden), dtype=torch.float32) * (1.0 / math.sqrt(q_hidden))).half(),
+        "wv": (torch.randn((q_hidden, kv_hidden), dtype=torch.float32) * (1.0 / math.sqrt(q_hidden))).half(),
+        "wo": (torch.randn((q_hidden, q_hidden), dtype=torch.float32) * (1.0 / math.sqrt(q_hidden))).half(),
+        "w_gate": (torch.randn((q_hidden, mlp_dim), dtype=torch.float32) * (1.0 / math.sqrt(q_hidden))).half(),
+        "w_up": (torch.randn((q_hidden, mlp_dim), dtype=torch.float32) * (1.0 / math.sqrt(q_hidden))).half(),
+        "w_down": (torch.randn((mlp_dim, q_hidden), dtype=torch.float32) * (1.0 / math.sqrt(mlp_dim))).half(),
+    }
+    pipe.prepare_uma(weights)
+    pipe.calibrate(warmup=1, runs=2, scalars={"kv_pos": 0, "kv_len": prefill_len})
+
+    # Populate persistent UMA KV-cache history AFTER calibration
+    k_hist = torch.randn((B, Hkv, MaxSkv, D), dtype=torch.float16) * 0.2
+    v_hist = torch.randn((B, Hkv, MaxSkv, D), dtype=torch.float16) * 0.2
+    k_hist[:, :, prefill_len:, :] = 0
+    v_hist[:, :, prefill_len:, :] = 0
+    pipe.get_tensor("k_cache").cpu_tensor.copy_(k_hist)
+    pipe.get_tensor("v_cache").cpu_tensor.copy_(v_hist)
+    ref_k_cache = k_hist.clone()
+    ref_v_cache = v_hist.clone()
+
+    def _ref_decode_step(x_in: torch.Tensor, pos: int) -> torch.Tensor:
+        x2 = x_in.float().reshape(1, q_hidden)
+        n1 = x2 * torch.rsqrt((x2 * x2).mean(dim=-1, keepdim=True) + 1e-6) * weights["w_norm1"].float()
+        q = (n1 @ weights["wq"].float()).reshape(B, 1, Hq, D).permute(0, 2, 1, 3)
+        k_new = (n1 @ weights["wk"].float()).reshape(B, 1, Hkv, D).permute(0, 2, 1, 3)
+        v_new = (n1 @ weights["wv"].float()).reshape(B, 1, Hkv, D).permute(0, 2, 1, 3)
+        ref_k_cache[:, :, pos : pos + 1, :] = k_new.half()
+        ref_v_cache[:, :, pos : pos + 1, :] = v_new.half()
+        kv_len = pos + 1
+        kg = ref_k_cache[:, :, :kv_len, :].float().repeat_interleave(Hq // Hkv, dim=1)
+        vg = ref_v_cache[:, :, :kv_len, :].float().repeat_interleave(Hq // Hkv, dim=1)
+        sc = torch.einsum("bhqd,bhkd->bhqk", q, kg) / math.sqrt(D)
+        attn = torch.einsum("bhqk,bhkd->bhqd", torch.softmax(sc, dim=-1), vg).permute(0, 2, 1, 3).reshape(1, q_hidden)
+        h1 = x2 + attn @ weights["wo"].float()
+        n2 = h1 * torch.rsqrt((h1 * h1).mean(dim=-1, keepdim=True) + 1e-6) * weights["w_norm2"].float()
+        mlp = (torch.nn.functional.silu(n2 @ weights["w_gate"].float()) * (n2 @ weights["w_up"].float())) @ weights["w_down"].float()
+        return (h1 + mlp).half().reshape(1, 1, q_hidden)
+
+    # Token 0 (CPU), Token 1 (preempt q_proj -> sticky batched Vulkan), Token 2 (cooldown -> CPU recovery)
+    tokens = [torch.randn((1, 1, q_hidden), dtype=torch.float16) * 0.5 for _ in range(3)]
+    for step, tok in enumerate(tokens):
+        pos = prefill_len + step
+        ref_step = _ref_decode_step(tok, pos)
+        if step == 0:
+            res = pipe.run({"x_3d": tok}, outputs=["out_3d"], scalars={"kv_pos": pos, "kv_len": pos + 1})
+            assert res.num_cpu_only_ops == 18
+            assert res.num_gpu_sticky_ops == 0
+        elif step == 1:
+            res = pipe.run(
+                {"x_3d": tok},
+                outputs=["out_3d"],
+                scalars={"kv_pos": pos, "kv_len": pos + 1},
+                op_overrides={"q_proj": {"preempt_after_ms": 0.0}},
+            )
+            assert res.num_preempted_ops == 1
+            assert res.num_gpu_sticky_ops == 16
+            assert res.final_runtime_state == "gpu_sticky"
+        else:
+            now_sec[0] += 0.050
+            res = pipe.run({"x_3d": tok}, outputs=["out_3d"], scalars={"kv_pos": pos, "kv_len": pos + 1})
+            assert res.num_cpu_probe_ops >= 1
+            assert res.num_cpu_only_ops == 18
+            assert res.final_runtime_state == "cpu"
+
+        torch.testing.assert_close(res.outputs["out_3d"], ref_step, rtol=2e-2, atol=2e-2)
+
+    torch.testing.assert_close(pipe.get_tensor("k_cache").cpu_tensor, ref_k_cache, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(pipe.get_tensor("v_cache").cpu_tensor, ref_v_cache, rtol=2e-2, atol=2e-2)
+
+
+@tilelang.testing.requires_vulkan
+def test_handoff_runtime_batch_ema_and_sticky_slow_ops():
+    M, N, K = 64, 64, 64
+    torch.manual_seed(0)
+    A = torch.randn((M, K), dtype=torch.float16) * 0.1
+    B = torch.randn((K, N), dtype=torch.float16) * 0.1
+
+    gemm = _make_gemm_kernel(M, N, K, block_M=32, block_N=32, block_K=32, dtype="float16", accum_dtype="float32")
+    ex = compile_preemptive_tile_handoff(gemm, num_cpu_threads=4)
+    tiny_model = HandoffCostModel(total_steps=ex.grid_info.total_tiles, cpu_base_ms=10.0, vk_fixed_ms=0.05, vk_full_ms=0.5, mode="uma")
+
+    # 1. Batch-draining final op must not inflate gpu_slowdown_ema with prior deferred ops' work.
+    rt_batch = HandoffRuntime(
+        sticky_enter_preemptions=1,
+        min_sticky_ops=10,
+        sticky_cooldown_ms=100.0,
+        gpu_degraded_threshold=2.0,
+        batch_vulkan_ops=True,
+        sticky_on_deadline=True,
+    )
+    pipe = HandoffPipeline(runtime=rt_batch, use_uma=True)
+    pipe.add_op("g0", ex, ["x", "w"], ["h0"])
+    pipe.add_op("g1", ex, ["h0", "w"], ["h1"])
+    pipe.add_op("g2", ex, ["h1", "w"], ["h2"])
+    pipe.add_op("g3", ex, ["h2", "w"], ["out"])
+    pipe.prepare_uma({"w": B})
+    pipe.calibrate(warmup=1, runs=2)
+
+    rt_batch.run_op("g0", ex, *pipe._op_call_args(pipe._ops[0], pipe._uma_slots), use_uma=True, preempt_after_ms=0.0, cost_model=tiny_model)
+    assert rt_batch.state == "gpu_sticky"
+    for idx in (1, 2):
+        rt_batch.run_op(
+            f"g{idx}",
+            ex,
+            *pipe._op_call_args(pipe._ops[idx], pipe._uma_slots),
+            use_uma=True,
+            defer_vulkan_sync=True,
+            cost_model=tiny_model,
+        )
+    # Force an artificial host-visible wait inside the batch before draining on g3
+    r_drain = rt_batch.run_op(
+        "g3",
+        ex,
+        *pipe._op_call_args(pipe._ops[3], pipe._uma_slots),
+        use_uma=True,
+        defer_vulkan_sync=False,
+        cost_model=tiny_model,
+    )
+    assert r_drain.start_device == "vulkan"
+    assert rt_batch.gpu_slowdown_ema == pytest.approx(1.0, abs=1e-6)
+    assert rt_batch.state == "gpu_sticky"
+    rt_batch.flush_vulkan()
+
+    # 2. sticky_enter_slow_ops promotes to gpu_sticky after N consecutive slow non-preempted CPU ops.
+    rt_slow = HandoffRuntime(
+        policy=AdaptiveHandoffPolicy(
+            mode="slowdown",
+            slowdown_threshold=1.35,
+            min_cpu_ms_for_handoff=0.0,
+            min_savings_ms=1000.0,
+        ),
+        sticky_enter_slowdown=1.35,
+        sticky_exit_slowdown=1.20,
+        sticky_enter_slow_ops=2,
+        ema_alpha=1.0,
+    )
+    uma_args = ex.prepare_uma(A, B)
+    slow_model = HandoffCostModel(total_steps=ex.grid_info.total_tiles, cpu_base_ms=0.005, vk_fixed_ms=1.0, vk_full_ms=1.0, mode="uma")
+    fast_model = HandoffCostModel(total_steps=ex.grid_info.total_tiles, cpu_base_ms=100.0, vk_fixed_ms=1.0, vk_full_ms=1.0, mode="uma")
+
+    r_s1 = rt_slow.run_op("s1", ex, *uma_args, use_uma=True, cost_model=slow_model)
+    assert r_s1.start_device == "cpu" and not r_s1.result.preempted
+    assert rt_slow.state == "cpu"
+
+    r_reset = rt_slow.run_op("healthy_reset", ex, *uma_args, use_uma=True, cost_model=fast_model)
+    assert r_reset.start_device == "cpu"
+    assert rt_slow.state == "cpu"
+
+    r_s2a = rt_slow.run_op("s2a", ex, *uma_args, use_uma=True, cost_model=slow_model)
+    assert r_s2a.start_device == "cpu" and rt_slow.state == "cpu"
+    r_s2b = rt_slow.run_op("s2b", ex, *uma_args, use_uma=True, cost_model=slow_model)
+    assert r_s2b.start_device == "cpu"
+    assert rt_slow.state == "gpu_sticky"
+
+    # 3. Online GPU EMA blends smoothly from 1.0 even on the first observation (no transient spike snap).
+    ema_model = HandoffCostModel(total_steps=16, cpu_base_ms=10.0, vk_fixed_ms=0.1, vk_full_ms=1.0, mode="uma")
+    ema_model.update_gpu_observation(1.0, 4.1, alpha=0.3)
+    assert ema_model.num_gpu_observations == 1
+    assert ema_model.gpu_slowdown_ema == pytest.approx(1.9, abs=1e-6)
+    ema_model.update_gpu_observation(1.0, 4.1, alpha=0.3)
+    assert ema_model.num_gpu_observations == 2
+    assert ema_model.gpu_slowdown_ema == pytest.approx(2.53, abs=1e-6)
+
+    # 4. Severe-stall bypass_small_op ops promote to gpu_sticky and reject cpu_probe only when sticky_enter_slow_ops is enabled.
+    Mb, Nb, Kb = 128, 128, 512
+    Ab = torch.randn((Mb, Kb), dtype=torch.float16) * 0.1
+    Bb = torch.randn((Kb, Nb), dtype=torch.float16) * 0.1
+    gemm_bp = _make_gemm_kernel(Mb, Nb, Kb, block_M=32, block_N=32, block_K=32, dtype="float16", accum_dtype="float32")
+    ex_bp = compile_preemptive_tile_handoff(gemm_bp, num_cpu_threads=1)
+    uma_bp = ex_bp.prepare_uma(Ab, Bb)
+    bypass_policy = AdaptiveHandoffPolicy(
+        mode="slowdown",
+        slowdown_threshold=1.35,
+        min_cpu_ms_for_handoff=0.5,
+        min_savings_ms=1000.0,
+    )
+    bypass_model = HandoffCostModel(total_steps=ex_bp.grid_info.total_tiles, cpu_base_ms=0.05, vk_fixed_ms=0.1, vk_full_ms=0.5, mode="uma")
+
+    rt_disabled = HandoffRuntime(policy=bypass_policy, sticky_enter_slow_ops=None, ema_alpha=1.0)
+    for idx in range(3):
+        rec = rt_disabled.run_op(f"bp_dis_{idx}", ex_bp, *uma_bp, use_uma=True, cost_model=bypass_model)
+        assert rec.result.trigger_reason == "bypass_small_op"
+    assert rt_disabled.state == "cpu"
+
+    rt_bp = HandoffRuntime(
+        policy=bypass_policy,
+        sticky_enter_slowdown=1.35,
+        sticky_exit_slowdown=1.20,
+        sticky_enter_slow_ops=2,
+        min_sticky_ops=0,
+        sticky_cooldown_ms=0.0,
+        max_sticky_cooldown_ms=10.0,
+        ema_alpha=1.0,
+    )
+    rb0 = rt_bp.run_op("bp_0", ex_bp, *uma_bp, use_uma=True, cost_model=bypass_model)
+    assert rb0.result.trigger_reason == "bypass_small_op"
+    assert rb0.result.cpu_ms >= 0.15
+    assert rt_bp.state == "cpu"
+
+    rb1 = rt_bp.run_op("bp_1", ex_bp, *uma_bp, use_uma=True, cost_model=bypass_model)
+    assert rb1.result.trigger_reason == "bypass_small_op"
+    assert rb1.result.cpu_ms >= 0.15
+    assert rt_bp.state == "gpu_sticky"
+
+    rb_probe = rt_bp.run_op("bp_probe", ex_bp, *uma_bp, use_uma=True, cost_model=bypass_model)
+    assert rb_probe.result.trigger_reason == "bypass_small_op"
+    assert rb_probe.runtime_state_before == "cpu_probe"
+    assert rb_probe.runtime_state_after == "gpu_sticky"
+    assert rt_bp.state == "gpu_sticky"
 
 
 if __name__ == "__main__":

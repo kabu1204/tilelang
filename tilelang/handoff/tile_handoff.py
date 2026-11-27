@@ -30,8 +30,10 @@ from .scheduler import (
     HandoffCostModel,
     MonitorTelemetry,
     get_cpu_hardware_info,
+    get_native_monitor_stats,
     has_native_handoff_monitor,
     has_native_handoff_pool,
+    warmup_native_handoff_monitor,
 )
 from .transforms import (
     make_cpu_kloop_multicore_preemptible_prim_func,
@@ -63,6 +65,7 @@ __all__ = [
     "TargetLike",
     "compile_preemptive_tile_handoff",
     "get_cpu_hardware_info",
+    "get_native_monitor_stats",
     "has_native_handoff_monitor",
     "has_native_handoff_pool",
     "inspect_kernel_grid",
@@ -74,4 +77,5 @@ __all__ = [
     "make_vulkan_kloop_multicore_prim_func",
     "make_vulkan_kloop_offset_prim_func",
     "make_vulkan_offset_prim_func",
+    "warmup_native_handoff_monitor",
 ]

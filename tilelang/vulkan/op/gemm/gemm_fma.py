@@ -23,6 +23,33 @@ from tvm import tirx
 GEMM_INST_VULKAN_FMA = "vulkan.fma"
 
 
+def _canonical_threads_m(rows: int, thread_nums: int) -> int:
+    """Choose a canonical M-axis thread count that depends only on ``(rows, thread_nums)``.
+
+    Keeping ``threads_m`` invariant across different GEMM output widths ensures
+    all 2D fragments of the same row extent ``M`` (e.g. FlashAttention ``acc_s``
+    with width ``block_N`` and ``acc_o`` with width ``D``) induce identical 1D
+    row-state layouts and avoid ``LayoutConflictException`` in ``T.Parallel``.
+    """
+    target_tm = thread_nums
+    for d in range(1, thread_nums + 1):
+        if thread_nums % d == 0 and d * d >= thread_nums:
+            target_tm = d
+            break
+
+    g = math.gcd(rows, thread_nums)
+    best_ge = None
+    best_le = 1
+    for d in range(1, g + 1):
+        if g % d != 0:
+            continue
+        if d >= target_tm:
+            best_ge = d
+            break
+        best_le = d
+    return best_ge if best_ge is not None else best_le
+
+
 def _tile2d_partition(rows: int, cols: int, thread_nums: int) -> tuple[int, int, int, int, int, int, int] | None:
     """Partition a 2D ``(rows, cols)`` tile across ``thread_nums`` threads.
 
@@ -34,28 +61,52 @@ def _tile2d_partition(rows: int, cols: int, thread_nums: int) -> tuple[int, int,
     rows, cols, thread_nums = int(rows), int(cols), int(thread_nums)
     if thread_nums <= 0 or (rows * cols) % thread_nums != 0:
         return None
-    elems_per_thread = (rows * cols) // thread_nums
-    for vec_n in (4, 2, 1):
-        if cols % vec_n != 0 or elems_per_thread % vec_n != 0:
+
+    tm_canon = _canonical_threads_m(rows, thread_nums)
+    tn_canon = thread_nums // tm_canon
+
+    if cols % tn_canon == 0:
+        threads_m, threads_n = tm_canon, tn_canon
+    else:
+        g = math.gcd(rows, thread_nums)
+        candidates: list[tuple[int, int, int]] = []
+        for d in range(1, g + 1):
+            if g % d != 0:
+                continue
+            tn = thread_nums // d
+            if cols % tn != 0:
+                continue
+            micro_n = cols // tn
+            cand_vec_n = 4 if micro_n % 4 == 0 else (2 if micro_n % 2 == 0 else 1)
+            candidates.append((d, tn, cand_vec_n))
+        if not candidates:
+            return None
+        threads_m, threads_n, _ = min(candidates, key=lambda item: (abs(item[0] - tm_canon), -item[2], -item[0]))
+
+    micro_m = rows // threads_m
+    micro_n = cols // threads_n
+    vec_n = 4 if micro_n % 4 == 0 else (2 if micro_n % 2 == 0 else 1)
+    repeat_n = micro_n // vec_n
+
+    best_reg = None
+    best_score = None
+    for reg_m in (8, 4, 2, 1):
+        if micro_m % reg_m != 0:
             continue
-        threads_n = math.gcd(thread_nums, cols // vec_n)
-        threads_m = thread_nums // threads_n
-        if rows % threads_m != 0 or (cols // vec_n) % threads_n != 0:
-            continue
-        micro_m = rows // threads_m
-        micro_n = cols // threads_n
-        repeat_n = micro_n // vec_n
-        reg_rn = 1
-        if micro_m == 1 and repeat_n % 2 == 0 and vec_n * 2 <= 8:
-            reg_rn = 2
-        reg_n = reg_rn * vec_n
-        reg_m = 1
-        for cand_m in (8, 4, 2, 1):
-            if micro_m % cand_m == 0 and cand_m * reg_n <= 32:
-                reg_m = cand_m
-                break
-        return (threads_m, threads_n, micro_m, micro_n, vec_n, reg_m, reg_rn)
-    return None
+        for reg_rn in (2, 1):
+            if repeat_n % reg_rn != 0:
+                continue
+            reg_n = reg_rn * vec_n
+            if reg_n > 8 or reg_m * reg_n > 32:
+                continue
+            score = (reg_m * reg_n, -(reg_m + reg_n), reg_rn)
+            if best_score is None or score > best_score:
+                best_score = score
+                best_reg = (reg_m, reg_rn)
+    if best_reg is None:
+        return None
+    reg_m, reg_rn = best_reg
+    return (threads_m, threads_n, micro_m, micro_n, vec_n, reg_m, reg_rn)
 
 
 def _linear_fragment(local_buf, thread_nums: int) -> T.Fragment:

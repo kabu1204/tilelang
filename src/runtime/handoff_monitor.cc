@@ -144,27 +144,71 @@ struct MonitorTelemetry {
   std::string overlap_error;
 };
 
-class MonitorSession {
+class ResidentMonitorWorker {
 public:
-  explicit MonitorSession(MonitorConfig cfg) : cfg_(std::move(cfg)) {}
+  ResidentMonitorWorker() = default;
 
-  ~MonitorSession() { Stop(); }
-
-  MonitorSession(const MonitorSession &) = delete;
-  MonitorSession &operator=(const MonitorSession &) = delete;
-
-  void Start() { worker_ = std::thread(&MonitorSession::Run_, this); }
-
-  MonitorTelemetry Stop() {
+  ~ResidentMonitorWorker() {
     {
       std::lock_guard<std::mutex> lock(mu_);
       stop_requested_.store(true, std::memory_order_release);
+      shutdown_ = true;
     }
     cv_.notify_all();
     if (worker_.joinable()) {
       worker_.join();
     }
-    return telemetry_;
+  }
+
+  ResidentMonitorWorker(const ResidentMonitorWorker &) = delete;
+  ResidentMonitorWorker &operator=(const ResidentMonitorWorker &) = delete;
+
+  void EnsureStarted(bool wait_ready = false) {
+    std::unique_lock<std::mutex> lock(mu_);
+    if (!started_) {
+      started_ = true;
+      worker_ = std::thread(&ResidentMonitorWorker::WorkerLoop_, this);
+    }
+    if (wait_ready) {
+      done_cv_.wait(lock, [this]() { return ready_ || shutdown_; });
+    }
+  }
+
+  void Arm(MonitorConfig cfg) {
+    EnsureStarted(false);
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      cfg_ = std::move(cfg);
+      telemetry_ = MonitorTelemetry{};
+      arm_tp_ = Clock::now();
+      stop_requested_.store(false, std::memory_order_release);
+      worker_done_.store(false, std::memory_order_release);
+      done_ = false;
+      ++generation_;
+    }
+    cv_.notify_one();
+  }
+
+  MonitorTelemetry StopAndCollect() {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      stop_requested_.store(true, std::memory_order_release);
+    }
+    cv_.notify_all();
+    for (int spin = 0; spin < 200; ++spin) {
+      if (worker_done_.load(std::memory_order_acquire)) {
+        break;
+      }
+      CpuRelax();
+    }
+    std::unique_lock<std::mutex> lock(mu_);
+    done_cv_.wait(lock, [this]() { return done_; });
+    MonitorTelemetry out = std::move(telemetry_);
+    telemetry_ = MonitorTelemetry{};
+    // Release TVM FFI/Vulkan handles and raw pointers while the worker sits
+    // idle.
+    cfg_ = MonitorConfig{};
+    return out;
   }
 
 private:
@@ -183,7 +227,7 @@ private:
   }
 
   // Hybrid sleep + microsecond tail-spin that eliminates macOS XNU timer
-  // coalescing overshoot while remaining cancellable by Stop().
+  // coalescing overshoot while remaining cancellable by StopAndCollect().
   bool WaitUntilPrecise_(std::unique_lock<std::mutex> &lock,
                          Clock::time_point target_tp) {
     constexpr auto kSpinWindow = std::chrono::microseconds(200);
@@ -323,11 +367,41 @@ private:
     }
   }
 
-  void Run_() {
+  void WorkerLoop_() {
 #if defined(__APPLE__)
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
-    const auto start_tp = Clock::now();
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      ready_ = true;
+    }
+    done_cv_.notify_all();
+
+    uint64_t seen_gen = 0;
+    std::unique_lock<std::mutex> lock(mu_);
+    while (true) {
+      cv_.wait(lock, [this, seen_gen]() {
+        return shutdown_ || generation_ != seen_gen;
+      });
+      if (shutdown_) {
+        return;
+      }
+      seen_gen = generation_;
+      const auto start_tp = arm_tp_;
+      lock.unlock();
+
+      if (!stop_requested_.load(std::memory_order_acquire)) {
+        RunSession_(start_tp);
+      }
+
+      lock.lock();
+      done_ = true;
+      worker_done_.store(true, std::memory_order_release);
+      done_cv_.notify_one();
+    }
+  }
+
+  void RunSession_(Clock::time_point start_tp) {
     auto elapsed_ms_since_start = [&start_tp]() -> double {
       return std::chrono::duration<double, std::milli>(Clock::now() - start_tp)
           .count();
@@ -528,16 +602,30 @@ private:
 
   MonitorConfig cfg_;
   MonitorTelemetry telemetry_;
+  Clock::time_point arm_tp_{};
   std::mutex mu_;
   std::condition_variable cv_;
+  std::condition_variable done_cv_;
   std::atomic<bool> stop_requested_{false};
+  std::atomic<bool> worker_done_{false};
+  uint64_t generation_{0};
+  bool started_{false};
+  bool ready_{false};
+  bool done_{true};
+  bool shutdown_{false};
   std::thread worker_;
 };
+
+constexpr size_t kMaxIdleMonitorWorkers = 4;
 
 struct MonitorRegistry {
   std::mutex mu;
   int64_t next_id{1};
-  std::unordered_map<int64_t, std::unique_ptr<MonitorSession>> sessions;
+  std::vector<std::unique_ptr<ResidentMonitorWorker>> idle_workers;
+  std::unordered_map<int64_t, std::unique_ptr<ResidentMonitorWorker>>
+      active_sessions;
+  int64_t total_spawns{0};
+  int64_t total_reuses{0};
 };
 
 MonitorRegistry &GetMonitorRegistry() {
@@ -682,29 +770,53 @@ int64_t StartMonitorPacked(const ffi::PackedArgs &args) {
     ParseOverlapConfig(args[22].cast<ffi::Map<ffi::String, ffi::Any>>(), &cfg);
   }
 
-  auto session = std::make_unique<MonitorSession>(std::move(cfg));
-  session->Start();
-
   auto &registry = GetMonitorRegistry();
-  std::lock_guard<std::mutex> lock(registry.mu);
-  const int64_t session_id = registry.next_id++;
-  registry.sessions.emplace(session_id, std::move(session));
+  std::unique_ptr<ResidentMonitorWorker> worker;
+  int64_t session_id = 0;
+  bool reused = false;
+  {
+    std::lock_guard<std::mutex> lock(registry.mu);
+    session_id = registry.next_id++;
+    if (!registry.idle_workers.empty()) {
+      worker = std::move(registry.idle_workers.back());
+      registry.idle_workers.pop_back();
+      ++registry.total_reuses;
+      reused = true;
+    } else {
+      ++registry.total_spawns;
+    }
+  }
+  if (!reused) {
+    worker = std::make_unique<ResidentMonitorWorker>();
+  }
+  worker->Arm(std::move(cfg));
+  {
+    std::lock_guard<std::mutex> lock(registry.mu);
+    registry.active_sessions.emplace(session_id, std::move(worker));
+  }
   return session_id;
 }
 
 ffi::Map<ffi::String, ffi::Any> StopMonitor(int64_t session_id) {
-  std::unique_ptr<MonitorSession> session;
+  std::unique_ptr<ResidentMonitorWorker> worker;
   {
     auto &registry = GetMonitorRegistry();
     std::lock_guard<std::mutex> lock(registry.mu);
-    auto it = registry.sessions.find(session_id);
-    TVM_FFI_CHECK(it != registry.sessions.end(), ValueError)
+    auto it = registry.active_sessions.find(session_id);
+    TVM_FFI_CHECK(it != registry.active_sessions.end(), ValueError)
         << "Unknown handoff monitor session_id: " << session_id;
-    session = std::move(it->second);
-    registry.sessions.erase(it);
+    worker = std::move(it->second);
+    registry.active_sessions.erase(it);
   }
 
-  const MonitorTelemetry t = session->Stop();
+  const MonitorTelemetry t = worker->StopAndCollect();
+  {
+    auto &registry = GetMonitorRegistry();
+    std::lock_guard<std::mutex> lock(registry.mu);
+    if (registry.idle_workers.size() < kMaxIdleMonitorWorkers) {
+      registry.idle_workers.push_back(std::move(worker));
+    }
+  }
   ffi::Map<ffi::String, ffi::Any> out;
   out.Set("triggered", t.triggered);
   out.Set("trigger_reason", ffi::String(t.trigger_reason));
@@ -723,6 +835,52 @@ ffi::Map<ffi::String, ffi::Any> StopMonitor(int64_t session_id) {
   return out;
 }
 
+int64_t WarmupMonitor(int32_t count) {
+  const size_t target = static_cast<size_t>(std::clamp<int32_t>(
+      count, 1, static_cast<int32_t>(kMaxIdleMonitorWorkers)));
+  auto &registry = GetMonitorRegistry();
+  size_t needed = 0;
+  {
+    std::lock_guard<std::mutex> lock(registry.mu);
+    const size_t current =
+        registry.idle_workers.size() + registry.active_sessions.size();
+    if (current >= target) {
+      return static_cast<int64_t>(registry.idle_workers.size());
+    }
+    needed = target - current;
+  }
+
+  std::vector<std::unique_ptr<ResidentMonitorWorker>> created;
+  created.reserve(needed);
+  for (size_t i = 0; i < needed; ++i) {
+    auto worker = std::make_unique<ResidentMonitorWorker>();
+    worker->EnsureStarted(true);
+    created.push_back(std::move(worker));
+  }
+
+  std::lock_guard<std::mutex> lock(registry.mu);
+  for (auto &worker : created) {
+    if (registry.idle_workers.size() < kMaxIdleMonitorWorkers) {
+      registry.idle_workers.push_back(std::move(worker));
+      ++registry.total_spawns;
+    }
+  }
+  return static_cast<int64_t>(registry.idle_workers.size());
+}
+
+ffi::Map<ffi::String, int64_t> GetMonitorStats() {
+  auto &registry = GetMonitorRegistry();
+  std::lock_guard<std::mutex> lock(registry.mu);
+  ffi::Map<ffi::String, int64_t> stats;
+  stats.Set("resident_idle",
+            static_cast<int64_t>(registry.idle_workers.size()));
+  stats.Set("active_sessions",
+            static_cast<int64_t>(registry.active_sessions.size()));
+  stats.Set("total_spawns", registry.total_spawns);
+  stats.Set("total_reuses", registry.total_reuses);
+  return stats;
+}
+
 } // namespace
 
 TVM_FFI_STATIC_INIT_BLOCK() {
@@ -732,7 +890,9 @@ TVM_FFI_STATIC_INIT_BLOCK() {
                   [](ffi::PackedArgs args, ffi::Any *ret) {
                     *ret = StartMonitorPacked(args);
                   })
-      .def("tl.handoff.stop_monitor", StopMonitor);
+      .def("tl.handoff.stop_monitor", StopMonitor)
+      .def("tl.handoff.warmup_monitor", WarmupMonitor)
+      .def("tl.handoff.monitor_stats", GetMonitorStats);
 }
 
 } // namespace handoff
