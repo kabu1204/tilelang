@@ -578,9 +578,10 @@ def test_adaptive_cost_model_and_guards():
     assert model_uma.vk_full_ms > 0.0
     assert executor.get_cost_model("uma") is model_uma
 
-    model_uma.update_gpu_observation(0.5, model_uma.vk_fixed_ms + 2.0 * model_uma.vk_full_ms * 0.5)
-    assert model_uma.num_gpu_observations == 1
-    assert model_uma.gpu_slowdown_ema > 1.0
+    obs_model = HandoffCostModel(total_steps=128, cpu_base_ms=5.0, vk_fixed_ms=0.3, vk_full_ms=2.0, mode="uma")
+    obs_model.update_gpu_observation(0.5, obs_model.vk_fixed_ms + 2.0 * obs_model.vk_full_ms * 0.5)
+    assert obs_model.num_gpu_observations == 1
+    assert obs_model.gpu_slowdown_ema > 1.0
 
     # Unit profitability checks
     synth = HandoffCostModel(total_steps=100, cpu_base_ms=20.0, vk_fixed_ms=1.0, vk_full_ms=3.0, mode="uma")
@@ -3192,6 +3193,285 @@ def test_subms_op_does_not_poison_runtime_gpu_ema():
     assert model_cpp_low.num_gpu_observations >= 1
     assert rt_cpp_low.gpu_slowdown_ema == pytest.approx(model_cpp_low.gpu_slowdown_ema)
     pipe_cpp_low.close()
+
+
+def _load_gpu_interference_module():
+    mod_path = Path(__file__).resolve().parents[3] / "benchmark" / "handoff" / "gpu_interference.py"
+    spec = importlib.util.spec_from_file_location("tilelang_handoff_gpu_interference", str(mod_path))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@tilelang.testing.requires_vulkan
+def test_uma_batched_calibration_subms_and_single_tile():
+    torch.manual_seed(0)
+    ex_rms = compile_preemptive_tile_handoff(make_rmsnorm_kernel(1, 896), num_cpu_threads=1)
+    x_rms = torch.randn((1, 896), dtype=torch.float16) * 0.25
+    w_rms = torch.ones((896,), dtype=torch.float16)
+    uma_rms = ex_rms.prepare_uma(x_rms, w_rms)
+    m_rms = ex_rms.calibrate(*uma_rms, use_uma=True, warmup=2, runs=3)
+    assert 0.002 <= m_rms.vk_full_ms < 0.5
+    assert m_rms.vk_fixed_ms >= 0.0
+
+    N, K, group_size = 896, 896, 32
+    A = (torch.randn((1, K), dtype=torch.float32) / math.sqrt(K)).half()
+    W = torch.randn((K, N), dtype=torch.float16) * 0.25
+    qw, sc = pack_w4a16_weights(W, group_size=group_size)
+    ex_gemv = compile_preemptive_tile_handoff(
+        make_w4a16_gemv_kernel(N, K, group_size=group_size, has_bias=False),
+        enable_kloop_handoff=True,
+        num_cpu_threads=4,
+    )
+    uma_gemv = ex_gemv.prepare_uma(A, qw, sc)
+    m_gemv = ex_gemv.calibrate(*uma_gemv, use_uma=True, warmup=2, runs=3)
+    assert 0.002 <= m_gemv.vk_full_ms < 0.5
+    assert m_gemv.vk_fixed_ms >= 0.0
+
+    rt = HandoffRuntime(batch_vulkan_ops=True)
+    pipe = HandoffPipeline(rt, use_uma=True, use_native_runner=True)
+    cur = "x"
+    for i in range(8):
+        nxt = f"h{i}"
+        pipe.add_op(f"g{i}", ex_gemv, [cur, "qw", "sc"], [nxt])
+        cur = nxt
+    pipe.prepare_uma({"x": A, "qw": qw, "sc": sc})
+    models = pipe.calibrate(warmup=1, runs=2, unique_executors=True)
+    assert 0.1 <= pipe._vk_batch_scale <= 4.0
+    assert 0.1 <= pipe._cpu_batch_scale <= 4.0
+    scaled_vk_ms = sum(models[op.name].vk_full_ms for op in pipe._ops) * pipe._vk_batch_scale
+    assert 0.01 < scaled_vk_ms < 5.0
+    pipe.close()
+
+
+@tilelang.testing.requires_vulkan
+@pytest.mark.parametrize("use_native", [False, True])
+def test_batch_gpu_ema_degradation_backoff_and_recovery_parity(use_native: bool):
+    M, N, K = 256, 256, 2048
+    torch.manual_seed(0)
+    scale = 1.0 / math.sqrt(K)
+    A = (torch.randn((M, K), dtype=torch.float32) * scale).to(torch.float16)
+    B = (torch.randn((K, N), dtype=torch.float32) * scale).to(torch.float16)
+
+    gemm = _make_gemm_kernel(M, N, K, block_M=64, block_N=64, block_K=32, dtype="float16", accum_dtype="float32")
+    ex = compile_preemptive_tile_handoff(gemm, num_cpu_threads=4)
+    eff_threads = ex._resolve_active_threads(None)
+
+    def _set_model(*, cpu_base_ms: float, vk_fixed_ms: float, vk_full_ms: float) -> HandoffCostModel:
+        m = HandoffCostModel(
+            total_steps=ex.total_steps,
+            cpu_base_ms=cpu_base_ms,
+            vk_fixed_ms=vk_fixed_ms,
+            vk_full_ms=vk_full_ms,
+            mode="uma",
+        )
+        ex._cost_models[("uma", eff_threads)] = m
+        return m
+
+    rt = HandoffRuntime(
+        policy=AdaptiveHandoffPolicy(mode="slowdown", min_cpu_ms_for_handoff=0.0, slowdown_threshold=1.5),
+        gpu_degraded_threshold=2.0,
+        gpu_recovery_threshold=1.4,
+        gpu_cooldown_ms=100.0,
+        max_gpu_cooldown_ms=400.0,
+        gpu_ema_alpha=1.0,
+        min_gpu_ema_vk_ms=0.5,
+        min_sticky_ops=100,
+        sticky_cooldown_ms=5000.0,
+        max_sticky_cooldown_ms=5000.0,
+        sticky_on_deadline=True,
+        batch_vulkan_ops=True,
+    )
+    pipe = HandoffPipeline(rt, use_uma=True, use_native_runner=use_native)
+    for i in range(8):
+        pipe.add_op(f"op{i}", ex, ["x", "w"], [f"h{i}"])
+    pipe.prepare_uma({"x": A, "w": B})
+    pipe.reset_batch_scales()
+
+    # Warm up Vulkan once so pipeline compilation doesn't skew timing.
+    _set_model(cpu_base_ms=50.0, vk_fixed_ms=0.05, vk_full_ms=0.10)
+    ex.run(*pipe._prepared_uma_args[0], use_uma=True, start_device="vulkan")
+
+    # 1. Batch execution exceeds expected time (7 * 0.10ms = 0.70ms << actual ~3-5ms) -> degrades GPU & drops to CPU.
+    r1 = pipe.run(outputs=["h7"], op_overrides={"op0": {"preempt_after_ms": 0.0}}, return_op_records=True)
+    assert r1.final_gpu_state == "degraded"
+    assert r1.final_runtime_state == "cpu"
+    assert r1.num_gpu_degradations == 1
+    assert rt.gpu_slowdown_ema >= 2.0
+    assert rt._gpu_backoff_level == 0
+
+    # 2. During GPU cooldown, all ops run on CPU with bypass_gpu_degraded and still update cpu_slowdown_ema.
+    r2 = pipe.run(outputs=["h7"], return_op_records=True)
+    assert r2.final_gpu_state == "degraded"
+    assert r2.num_cpu_only_ops == 8
+    assert r2.num_gpu_sticky_ops == 0
+    assert all(rec.result.trigger_reason == "bypass_gpu_degraded" for rec in r2.op_records)
+
+    # 3. After cooldown (100ms), bounded probe drains mid-pipeline (at op5, projected=5*0.10=0.50 >= 0.50), fails -> backoff=1 (200ms).
+    time.sleep(0.115)
+    r3 = pipe.run(outputs=["h7"], op_overrides={"op0": {"preempt_after_ms": 0.0}}, return_op_records=True)
+    assert r3.num_gpu_probes == 1
+    assert r3.num_gpu_recoveries == 0
+    assert r3.final_gpu_state == "degraded"
+    assert r3.final_runtime_state == "cpu"
+    assert rt._gpu_backoff_level == 1
+    assert r3.num_gpu_sticky_ops == 5
+    assert r3.num_cpu_only_ops == 2
+    assert [rec.result.trigger_reason for rec in r3.op_records[6:]] == ["bypass_gpu_degraded"] * 2
+
+    # 4. At +75ms (<< doubled 200ms cooldown even including CPU run), GPU remains quarantined.
+    time.sleep(0.075)
+    r4 = pipe.run(outputs=["h7"], return_op_records=False)
+    assert r4.final_gpu_state == "degraded"
+    assert r4.num_gpu_sticky_ops == 0
+    assert r4.num_cpu_only_ops == 8
+
+    # 5. After doubled cooldown (>200ms) with healthy GPU speed relative to model, probe succeeds and restores gpu_sticky!
+    time.sleep(0.145)
+    _set_model(cpu_base_ms=50.0, vk_fixed_ms=0.05, vk_full_ms=20.0)
+    r5 = pipe.run(outputs=["h7"], op_overrides={"op0": {"preempt_after_ms": 0.0}}, return_op_records=True)
+    assert r5.num_gpu_probes == 1
+    assert r5.num_gpu_recoveries == 1
+    assert r5.final_gpu_state == "healthy"
+    assert r5.final_runtime_state == "gpu_sticky"
+    assert rt._gpu_backoff_level == 0
+    assert r5.num_gpu_sticky_ops == 7
+    pipe.close()
+
+
+@tilelang.testing.requires_vulkan
+@pytest.mark.parametrize("use_native", [False, True])
+def test_cost_aware_dual_contention_arbitration_parity(use_native: bool):
+    M, N, K = 256, 256, 2048
+    torch.manual_seed(0)
+    scale = 1.0 / math.sqrt(K)
+    A = (torch.randn((M, K), dtype=torch.float32) * scale).to(torch.float16)
+    B = (torch.randn((K, N), dtype=torch.float32) * scale).to(torch.float16)
+
+    gemm = _make_gemm_kernel(M, N, K, block_M=64, block_N=64, block_K=32, dtype="float16", accum_dtype="float32")
+    ex = compile_preemptive_tile_handoff(gemm, num_cpu_threads=4)
+    eff_threads = ex._resolve_active_threads(None)
+
+    def _run_case(fallback_mode: str, *, cpu_base_ms: float) -> tuple[str, str, float]:
+        ex._cost_models[("uma", eff_threads)] = HandoffCostModel(
+            total_steps=ex.total_steps,
+            cpu_base_ms=cpu_base_ms,
+            vk_fixed_ms=0.05,
+            vk_full_ms=0.10,
+            mode="uma",
+        )
+        rt = HandoffRuntime(
+            policy=AdaptiveHandoffPolicy(mode="slowdown", min_cpu_ms_for_handoff=0.0),
+            gpu_degraded_threshold=2.0,
+            gpu_ema_alpha=1.0,
+            min_gpu_ema_vk_ms=0.25,
+            gpu_fallback_mode=fallback_mode,  # type: ignore[arg-type]
+            min_sticky_ops=100,
+            sticky_cooldown_ms=5000.0,
+            max_sticky_cooldown_ms=5000.0,
+            sticky_on_deadline=True,
+            batch_vulkan_ops=True,
+        )
+        pipe = HandoffPipeline(rt, use_uma=True, use_native_runner=use_native)
+        for i in range(4):
+            pipe.add_op(f"op{i}", ex, ["x", "w"], [f"h{i}"])
+        pipe.prepare_uma({"x": A, "w": B})
+        pipe.reset_batch_scales()
+        res = pipe.run(outputs=["h3"], op_overrides={"op0": {"preempt_after_ms": 0.0}}, return_op_records=False)
+        pipe.close()
+        return res.final_gpu_state, res.final_runtime_state, res.gpu_slowdown_ema
+
+    # Warm up Vulkan once
+    ex.prepare_uma(A, B)
+    ex.warmup_vulkan(use_uma=True)
+
+    # Case A (Decode-like: contended GPU > contended CPU) -> both threshold and cost_aware fall back to CPU.
+    for fb_mode in ("threshold", "cost_aware"):
+        g_state, r_state, g_ema = _run_case(fb_mode, cpu_base_ms=0.3)
+        assert g_ema >= 2.0
+        assert g_state == "degraded"
+        assert r_state == "cpu"
+
+    # Case B (Prefill-like: contended GPU << contended CPU despite high gpu_slowdown_ema) -> cost_aware stays on GPU.
+    t_g_state, t_r_state, t_ema = _run_case("threshold", cpu_base_ms=500.0)
+    c_g_state, c_r_state, c_ema = _run_case("cost_aware", cpu_base_ms=500.0)
+    assert t_ema >= 2.0 and c_ema >= 2.0
+    assert t_g_state == "degraded" and t_r_state == "cpu"
+    assert c_g_state == "healthy" and c_r_state == "gpu_sticky"
+
+
+@tilelang.testing.requires_vulkan
+def test_real_gpu_interference_closed_loop_fallback():
+    gi = _load_gpu_interference_module()
+    torch.manual_seed(0)
+    M, N, K, group_size = 64, 1024, 2048, 32
+    A = (torch.randn((M, K), dtype=torch.float32) / math.sqrt(K)).half()
+    W = torch.randn((K, N), dtype=torch.float16) * 0.25
+    qw, sc = pack_w4a16_weights(W, group_size=group_size)
+    ex = compile_preemptive_tile_handoff(
+        make_w4a16_gemm_kernel(M, N, K, block_M=32, block_N=64, block_K=32, group_size=group_size, has_bias=False),
+        num_cpu_threads=4,
+    )
+
+    rt = HandoffRuntime(
+        policy=AdaptiveHandoffPolicy(mode="slowdown", min_cpu_ms_for_handoff=0.0),
+        gpu_degraded_threshold=2.2,
+        gpu_recovery_threshold=1.75,
+        gpu_cooldown_ms=80.0,
+        max_gpu_cooldown_ms=500.0,
+        gpu_ema_alpha=0.6,
+        min_gpu_ema_vk_ms=2.0,
+        min_sticky_ops=100,
+        sticky_cooldown_ms=5000.0,
+        max_sticky_cooldown_ms=5000.0,
+        sticky_on_deadline=True,
+        batch_vulkan_ops=True,
+    )
+    pipe = HandoffPipeline(rt, use_uma=True, use_native_runner=True)
+    for i in range(16):
+        pipe.add_op(f"gemm{i}", ex, ["x", "qw", "sc"], [f"y{i}"])
+    pipe.prepare_uma({"x": A, "qw": qw, "sc": sc})
+    pipe.calibrate(warmup=1, runs=2, unique_executors=True)
+
+    ref_y = (A.float() @ dequant_w4a16_reference(qw, sc, group_size).float()).half()
+
+    # 1. Idle GPU: sticky Vulkan runs stay healthy.
+    r_idle = pipe.run(outputs=["y15"], op_overrides={"gemm0": {"preempt_after_ms": 0.0}}, return_op_records=False)
+    assert r_idle.final_gpu_state == "healthy"
+    assert r_idle.final_runtime_state == "gpu_sticky"
+    torch.testing.assert_close(r_idle.outputs["y15"].float(), ref_y.float(), rtol=2e-2, atol=2e-2)
+
+    # 2. Real background GPU contention (no gpu_busy_flag oracle) drives closed-loop degradation.
+    load_ctx = (
+        gi.RealMPSGpuLoad(num_workers=2, dim=4096, iters_per_sync=4, start_active=False)
+        if gi.has_mps_gpu()
+        else gi.RealVulkanGpuLoad(num_workers=2, dim=2048, iters_per_sync=3, start_active=False)
+    )
+    with load_ctx as gpu_load:
+        gpu_load.set_active(True, settle_s=0.08)
+        degraded = False
+        for _ in range(8):
+            r_load = pipe.run(outputs=["y15"], return_op_records=False)
+            if r_load.final_gpu_state == "degraded":
+                degraded = True
+                break
+        assert degraded is True, f"Expected GPU degradation under real load, got gpu_ema={rt.gpu_slowdown_ema:.2f}"
+        assert rt.state == "cpu"
+
+        r_cpu_fb = pipe.run(outputs=["y15"], return_op_records=False)
+        assert r_cpu_fb.num_cpu_only_ops == 16
+        assert r_cpu_fb.num_gpu_sticky_ops == 0
+        torch.testing.assert_close(r_cpu_fb.outputs["y15"].float(), ref_y.float(), rtol=2e-2, atol=2e-2)
+
+        # 3. Stop interference and let cooldown expire -> probe recovers back to healthy GPU.
+        gpu_load.set_active(False, settle_s=0.12)
+        r_rec = pipe.run(outputs=["y15"], op_overrides={"gemm0": {"preempt_after_ms": 0.0}}, return_op_records=False)
+        assert r_rec.final_gpu_state == "healthy"
+        assert r_rec.num_gpu_recoveries >= 1
+        torch.testing.assert_close(r_rec.outputs["y15"].float(), ref_y.float(), rtol=2e-2, atol=2e-2)
+
+    pipe.close()
 
 
 if __name__ == "__main__":

@@ -1121,7 +1121,40 @@ class PreemptiveTileHandoffExecutor:
         vk_full_samples = [self._run_vk_slice(call_args, 0, 0, mode) for _ in range(n_runs)]
         vk_total_full = statistics.median(vk_full_samples)
 
-        if min_frac < 0.99:
+        if mode == "uma" and vk_total_full < 50.0:
+            batch_count = 16 if vk_total_full < 0.5 else (8 if vk_total_full < 2.0 else (4 if vk_total_full < 10.0 else 2))
+            vk_call_args = [call_args[ps.idx] if ps.is_scalar else self._uma_pairs[ps.idx].vk_tensor for ps in self._param_specs]
+            partial_vks = [pair.vk_tensor for pair in self._partial_states_uma]
+            mc_kloop = self._multicore_enabled and self.kloop_enabled
+            resume_vk = self._resume_meta_uma.vk_tensor if mc_kloop else None
+
+            def _run_vk_batched(count: int) -> float:
+                t0 = time.perf_counter()
+                for _ in range(count):
+                    self._invoke_vulkan_kernel(
+                        vk_call_args,
+                        partial_vks,
+                        resume_vk,
+                        cpu_tiles=0,
+                        tail_start=0,
+                        gpu_tiles=total_tiles,
+                        completed_k=0,
+                        num_resume=0,
+                    )
+                sync_vulkan_uma(self.vulkan_device_id)
+                return (time.perf_counter() - t0) * 1000.0
+
+            if n_warmup > 0:
+                _run_vk_batched(batch_count)
+            t_single = statistics.median(_run_vk_batched(1) for _ in range(n_runs))
+            t_batch = statistics.median(_run_vk_batched(batch_count) for _ in range(n_runs))
+            vk_var = (
+                max(0.002, (t_batch - t_single) / float(batch_count - 1))
+                if t_batch > t_single
+                else max(0.002, t_batch / float(batch_count))
+            )
+            vk_fixed = max(0.0, vk_total_full - vk_var)
+        elif min_frac < 0.99:
             for _ in range(n_warmup):
                 self._run_vk_slice(call_args, min_tile, min_k, mode)
             vk_min_samples = [self._run_vk_slice(call_args, min_tile, min_k, mode) for _ in range(n_runs)]
@@ -1254,6 +1287,8 @@ class PreemptiveTileHandoffExecutor:
         defer_sync: bool = False,
         trigger_reason_override: str | None = None,
         update_gpu_ema: bool = True,
+        gpu_quarantined: bool = False,
+        monitor_gpu_ema_override: float | None = None,
     ) -> HandoffResult:
         """Execute tiles ``[0, ...)`` on CPU until preempted or split, or directly on Vulkan."""
         t_total0 = time.perf_counter()
@@ -1360,6 +1395,8 @@ class PreemptiveTileHandoffExecutor:
             if policy.mode != "deadline" and tile_split is None and k_split is None:
                 if gpu_busy and policy.gpu_busy_penalty_ms >= 1e5:
                     bypass_reason = "bypass_gpu_busy"
+                elif gpu_quarantined:
+                    bypass_reason = "bypass_gpu_degraded"
                 elif (
                     active_model.cpu_base_ms < policy.min_cpu_ms_for_handoff
                     and active_model.cpu_base_ms <= active_model.vk_fixed_ms + policy.min_savings_ms
@@ -1430,6 +1467,7 @@ class PreemptiveTileHandoffExecutor:
                                 progress_stride=live_progress_stride,
                                 overlap_config=overlap_cfg,
                                 keepalive_refs=keepalive_refs,
+                                gpu_slowdown_ema_override=monitor_gpu_ema_override,
                             )
                     elif preempt_after_ms is not None:
                         if preempt_after_ms <= 0.0:

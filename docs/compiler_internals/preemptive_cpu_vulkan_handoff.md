@@ -56,9 +56,13 @@ TileLang includes a single-source heterogeneous execution framework (`tilelang.h
 - `ResidentMonitorWorker` maintains up to `kMaxIdleMonitorWorkers = 4` warm C++ threads (`QOS_CLASS_USER_INTERACTIVE` on Apple) to eliminate per-operator `std::thread` spawn/join latency.
 - On multi-core outer-tile handoff (`overlap_gpu=True`), as soon as the monitor sets the stop bit and freezes `frozen_tail`, the C++ monitor thread immediately launches the Vulkan continuation kernel on `cfg_.vk_fn` concurrently while CPU workers finish their in-flight tiles.
 
-### 4. Cross-Op Sticky Hysteresis (`HandoffRuntime` & `HandoffPipeline`)
-- `HandoffRuntime` tracks `cpu_slowdown_ema` and `gpu_slowdown_ema` with a Schmitt-trigger state machine (`"cpu"` → `"gpu_sticky"` → `"cpu_probe"`).
+### 4. Cross-Op Sticky Hysteresis, Batch GPU Telemetry & Recovery (`HandoffRuntime` & `HandoffPipeline`)
+- `HandoffRuntime` tracks `cpu_slowdown_ema` and `gpu_slowdown_ema` with symmetric state machines:
+  - CPU state: `"cpu"` → `"gpu_sticky"` → `"cpu_probe"`
+  - GPU health state: `"healthy"` → `"degraded"` → `"probe"` (with configurable `gpu_degraded_threshold`, `gpu_recovery_threshold`, exponential `gpu_cooldown_ms` → `max_gpu_cooldown_ms` backoff, `enable_gpu_recovery`, and `gpu_fallback_mode` `"threshold"` or `"cost_aware"`).
 - Under sustained CPU contention, downstream operators start directly on Vulkan (`start_device="vulkan"`), deferring `sync_vulkan_uma` across consecutive UMA operators (`batch_vulkan_ops=True`) until a CPU boundary or pipeline end.
+- **Batched UMA & Pipeline Calibration**: `PreemptiveTileHandoffExecutor.calibrate(..., use_uma=True)` uses tight batched Vulkan dispatch for sub-50ms UMA kernels to isolate per-op `vk_full_ms` from sync overhead, and `HandoffPipeline.calibrate(..., calibrate_batch_scales=True)` calibrates pipeline-level `vk_batch_scale` and `cpu_batch_scale` in C++ (`NativePipeline::BenchmarkBackends` / `tl.handoff.benchmark_pipeline_backends`) so multi-op batches predict true pipeline latency accurately.
+- **Closed-Loop Batch GPU EMA & Bounded Probe Drain**: Both `HandoffRuntime` (Python) and `NativePipeline` (C++) accumulate expected variable GPU time across deferred Vulkan batches (`enable_batch_gpu_ema=True`) and update `gpu_slowdown_ema` at batch flush against `min_gpu_ema_vk_ms`—eliminating any oracle `gpu_busy` dependency under cross-process Metal/MPS or Vulkan contention. During `"probe"`, deferred batches flush as soon as accumulated expected GPU work reaches `min_gpu_ema_vk_ms`; under `gpu_fallback_mode="cost_aware"`, dual CPU+GPU contention only falls back when contended GPU latency exceeds contended CPU cost (`fixed + expected_var * gpu_slowdown_ema >= expected_cpu * cpu_slowdown_ema`).
 - `HandoffPipeline` compiles to a native C++ `NativePipeline` (`use_native_runner="auto"`) that dispatches `TLCPUSourceWrapper::call_argv`, monitors, and Vulkan FFI kernels across hundreds of operators with zero per-op Python loop overhead; pass `return_op_records=False` to skip per-op telemetry materialization on latency-sensitive LLM decode loops.
 - `HandoffPipeline.run(..., scalars={...})` supports dynamic per-run scalar overrides (such as autoregressive decode `pos_offset` / `kv_pos` / `kv_len`) patched directly inside C++ without recompiling or rebinding UMA buffers.
 
@@ -126,8 +130,9 @@ python -m pytest \
   testing/python/vulkan/test_vulkan_preemptive_handoff.py \
   testing/python/cpu/test_tilelang_cpu_dual_target.py -ra
 
-# Run Step 1-10 reproducible handoff benchmarks (see benchmark/handoff/README.md)
+# Run Step 1-11 reproducible handoff benchmarks (see benchmark/handoff/README.md)
 python benchmark/handoff/bench_step8_llm_decode_and_resident_monitor.py
 python benchmark/handoff/bench_step9_w4a16_llm_and_cpp_pipeline.py
 python benchmark/handoff/bench_step10_w4a16_decode_opt_and_gguf.py
+python benchmark/handoff/bench_step11_gpu_interference.py --download-qwen25-05b --max-new-tokens 64
 ```

@@ -266,6 +266,7 @@ class _PythonFallbackMonitor:
         cost_model: HandoffCostModel | None,
         total_steps: int,
         progress_stride: int,
+        gpu_slowdown_ema_override: float | None = None,
     ) -> None:
         self._flag_tensor = flag_tensor
         self._progress_tensor = progress_tensor
@@ -274,6 +275,7 @@ class _PythonFallbackMonitor:
         self._cost_model = cost_model
         self._total_steps = max(1, int(total_steps))
         self._progress_stride = max(1, int(progress_stride))
+        self._gpu_slowdown_ema_override = float(gpu_slowdown_ema_override) if gpu_slowdown_ema_override is not None else None
         self._stop_event = threading.Event()
         self._telemetry = MonitorTelemetry()
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -382,7 +384,17 @@ class _PythonFallbackMonitor:
 
             gpu_busy = self._gpu_busy_flag is not None and int(self._gpu_busy_flag[0].item()) != 0
             gpu_penalty = p.gpu_busy_penalty_ms if gpu_busy else 0.0
-            vk_rem_ms = cm.estimate_vk_remaining_ms(rem_frac, gpu_penalty_ms=gpu_penalty)
+            if self._gpu_slowdown_ema_override is not None:
+                if rem_frac <= 0.0:
+                    vk_rem_ms = 0.0
+                else:
+                    vk_rem_ms = (
+                        cm.vk_fixed_ms
+                        + cm.vk_full_ms * min(1.0, max(0.0, float(rem_frac))) * self._gpu_slowdown_ema_override
+                        + max(0.0, float(gpu_penalty))
+                    )
+            else:
+                vk_rem_ms = cm.estimate_vk_remaining_ms(rem_frac, gpu_penalty_ms=gpu_penalty)
             cpu_rem_ms = cm.estimate_cpu_remaining_ms(rem_steps, observed_rate=cur_rate)
             self._telemetry.est_cpu_rem_ms = cpu_rem_ms
             self._telemetry.est_vk_rem_ms = vk_rem_ms
@@ -439,6 +451,7 @@ class HandoffMonitorHandle:
         progress_stride: int,
         overlap_config: dict[str, Any] | None = None,
         keepalive_refs: tuple[Any, ...] = (),
+        gpu_slowdown_ema_override: float | None = None,
     ) -> None:
         self._native_session_id: int | None = None
         self._py_monitor: _PythonFallbackMonitor | None = None
@@ -462,7 +475,11 @@ class HandoffMonitorHandle:
             cpu_rate = float(cost_model.cpu_rate_steps_per_ms) if cost_model is not None else 1.0
             vk_fixed = float(cost_model.vk_fixed_ms) if cost_model is not None else 0.0
             vk_full = float(cost_model.vk_full_ms) if cost_model is not None else 0.0
-            gpu_ema = float(cost_model.gpu_slowdown_ema) if cost_model is not None else 1.0
+            gpu_ema = (
+                float(gpu_slowdown_ema_override)
+                if gpu_slowdown_ema_override is not None
+                else (float(cost_model.gpu_slowdown_ema) if cost_model is not None else 1.0)
+            )
 
             call_args = [
                 flag_ptr,
@@ -500,6 +517,7 @@ class HandoffMonitorHandle:
                 cost_model=cost_model,
                 total_steps=total_steps,
                 progress_stride=progress_stride,
+                gpu_slowdown_ema_override=gpu_slowdown_ema_override,
             )
             self._py_monitor.start()
 

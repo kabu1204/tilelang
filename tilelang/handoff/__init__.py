@@ -22,6 +22,8 @@ from .llm_ops import (
 )
 from .pipeline import (
     DevicePreference,
+    GpuFallbackMode,
+    GpuHealthState,
     HandoffPipeline,
     HandoffRuntime,
     PipelineOpRecord,
@@ -76,6 +78,8 @@ from .uma import (
 __all__ = [
     "AdaptiveHandoffPolicy",
     "DevicePreference",
+    "GpuFallbackMode",
+    "GpuHealthState",
     "HandoffCostModel",
     "HandoffMonitorHandle",
     "HandoffPipeline",

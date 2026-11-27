@@ -12,6 +12,7 @@ Reproducible benchmark suite tracking the progression of single-source CPU -> Vu
 8. `bench_step8_llm_decode_and_resident_monitor.py`: Resident C++ monitor pool overhead/precision, `head_dim=64/128` GQA FlashAttention (`fp32`/`fp16`), long-context LLM Decode (`Sq=1, 8`, `Skv=4096, 16384`) + GEMV/Skinny GEMM, and 4-layer Transformer Decode & Prefill pipelines under real OS CPU background load (P50/P95/P99).
 9. `bench_step9_w4a16_llm_and_cpp_pipeline.py`: W4A16/W8A16 quantized GEMM/GEMV + mid-K-loop handoff, native C++ `HandoffPipeline` vs Python runner (`16`/`72`/`432` ops), 2-layer Qwen2.5-0.5B accuracy verification, full 24-layer Prefill TTFT & Decode TPOT/P95/P99 under real OS CPU load, and optional real `--gguf` inference via `gguf_loader.py`.
 10. `bench_step10_w4a16_decode_opt_and_gguf.py`: Optimized register-unpack W4A16/W8A16 Decode GEMV kernels (`make_w4a16_gemv_kernel` / `make_w8a16_gemv_kernel`), fused Transformer ops (`llm_ops.py`, 217 ops/token), cross-pipeline zero-copy `shared_slots` UMA sharing across Prefill & Decode, and real `Qwen2.5-0.5B-Instruct-Q4_0.gguf` end-to-end generation (`--gguf` / `--download-qwen25-05b`).
+11. `bench_step11_gpu_interference.py` (+ `gpu_interference.py`): Closed-loop CPU/GPU handoff under real concurrent cross-process GPU contention (`RealMPSGpuLoad` Metal/MPS, `RealVulkanGpuLoad` Vulkan compute) and dual OS CPU + GPU contention (`RealOSCpuLoad`): pipeline-level `vk_batch_scale`/`cpu_batch_scale` calibration validation, 5-phase live timeline (Idle -> OS CPU Load -> Real GPU Load -> Recovery + OS CPU Load -> Idle Return), dual-contention `gpu_fallback_mode="threshold"` vs `"cost_aware"` arbitration across Decode & Prefill, and dynamic-interference `Qwen2.5-0.5B-Instruct-Q4_0.gguf` generation.
 
 ## Usage
 
@@ -29,6 +30,8 @@ python benchmark/handoff/bench_step9_w4a16_llm_and_cpp_pipeline.py
 python benchmark/handoff/bench_step10_w4a16_decode_opt_and_gguf.py
 # Real Qwen2.5-0.5B-Instruct-Q4_0.gguf inference demo:
 python benchmark/handoff/bench_step10_w4a16_decode_opt_and_gguf.py --download-qwen25-05b --max-new-tokens 48
+# Closed-loop CPU/GPU handoff under real concurrent GPU & dual contention:
+python benchmark/handoff/bench_step11_gpu_interference.py --download-qwen25-05b --max-new-tokens 64
 ```
 
 Set `TILELANG_DISABLE_CACHE=1` when benchmarking fresh IR/compiler changes.

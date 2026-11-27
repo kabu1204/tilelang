@@ -203,7 +203,16 @@ struct RuntimeConfig {
   int64_t recovery_confirm_probes{1};
   double ema_alpha{0.35};
   double gpu_degraded_threshold{2.5};
+  double gpu_recovery_threshold{1.75};
+  double gpu_cooldown_ms{200.0};
+  double max_gpu_cooldown_ms{2000.0};
+  double gpu_ema_alpha{0.3};
   double min_gpu_ema_vk_ms{2.0};
+  bool enable_batch_gpu_ema{true};
+  bool enable_gpu_recovery{true};
+  std::string gpu_fallback_mode{"threshold"};
+  bool has_max_vulkan_batch_expected_ms{false};
+  double max_vulkan_batch_expected_ms{0.0};
   bool batch_vulkan_ops{true};
   bool sticky_on_deadline{false};
   bool has_sticky_enter_slow_ops{false};
@@ -212,6 +221,7 @@ struct RuntimeConfig {
 
 struct RuntimeState {
   std::string state{"cpu"};
+  std::string gpu_state{"healthy"};
   double cpu_slowdown_ema{1.0};
   double gpu_slowdown_ema{1.0};
   int64_t consecutive_preemptions{0};
@@ -220,11 +230,34 @@ struct RuntimeState {
   double sticky_enter_ts{0.0};
   int64_t backoff_level{0};
   int64_t healthy_probe_streak{0};
+  double gpu_degraded_ts{0.0};
+  int64_t gpu_backoff_level{0};
   bool pending_vulkan_sync{false};
   int64_t total_ops_executed{0};
   int64_t total_gpu_sticky_ops{0};
   int64_t total_preemptions{0};
   int64_t total_recoveries{0};
+  int64_t total_gpu_degradations{0};
+  int64_t total_gpu_recoveries{0};
+  int64_t total_gpu_probes{0};
+};
+
+struct VkBatchAccum {
+  Clock::time_point start_tp{};
+  double expected_var_ms{0.0};
+  double expected_cpu_ms{0.0};
+  double fixed_ms{0.0};
+  int64_t op_count{0};
+  bool valid{false};
+
+  void Clear() {
+    start_tp = Clock::time_point{};
+    expected_var_ms = 0.0;
+    expected_cpu_ms = 0.0;
+    fixed_ms = 0.0;
+    op_count = 0;
+    valid = false;
+  }
 };
 
 struct OpOverride {
@@ -340,10 +373,139 @@ inline bool CooldownReadyForProbe(const RuntimeConfig &cfg,
   return elapsed_ms >= EffectiveCooldownMs(cfg, rt);
 }
 
+inline double EffectiveGpuCooldownMs(const RuntimeConfig &cfg,
+                                     const RuntimeState &rt) {
+  if (cfg.gpu_cooldown_ms <= 0.0) {
+    return 0.0;
+  }
+  const int exp = static_cast<int>(std::min<int64_t>(rt.gpu_backoff_level, 60));
+  return std::min(cfg.max_gpu_cooldown_ms,
+                  std::ldexp(cfg.gpu_cooldown_ms, exp));
+}
+
+inline bool GpuCooldownReadyForProbe(const RuntimeConfig &cfg,
+                                     const RuntimeState &rt, double now_s) {
+  const double elapsed_ms = (now_s - rt.gpu_degraded_ts) * 1000.0;
+  return elapsed_ms >= EffectiveGpuCooldownMs(cfg, rt);
+}
+
 inline bool CanUseGpu(const RuntimeConfig &cfg, const RuntimeState &rt,
                       const NativeOp &op, bool gpu_busy_now) {
-  return !gpu_busy_now && rt.gpu_slowdown_ema < cfg.gpu_degraded_threshold &&
-         op.vk_available;
+  if (gpu_busy_now || !op.vk_available || rt.gpu_state == "degraded") {
+    return false;
+  }
+  if (rt.gpu_state == "probe") {
+    return true;
+  }
+  return cfg.gpu_fallback_mode == "cost_aware" ||
+         rt.gpu_slowdown_ema < cfg.gpu_degraded_threshold;
+}
+
+inline void EnterGpuDegraded(RuntimeState *rt, double now_s,
+                             bool increment_backoff) {
+  if (rt->gpu_state != "degraded" && !increment_backoff) {
+    ++rt->total_gpu_degradations;
+  }
+  rt->gpu_state = "degraded";
+  rt->gpu_backoff_level = increment_backoff ? (rt->gpu_backoff_level + 1) : 0;
+  rt->gpu_degraded_ts = now_s;
+  rt->state = "cpu";
+  rt->sticky_ops_done = 0;
+  rt->healthy_probe_streak = 0;
+  rt->consecutive_slow_ops = 0;
+  rt->consecutive_preemptions = 0;
+}
+
+inline bool ApplyGpuObservation(const RuntimeConfig &cfg, RuntimeState *rt,
+                                double expected_var_ms, double fixed_ms,
+                                double expected_cpu_ms, double actual_ms,
+                                double now_s, bool gpu_busy_now) {
+  if (gpu_busy_now || expected_var_ms < cfg.min_gpu_ema_vk_ms ||
+      expected_var_ms <= 0.1) {
+    return false;
+  }
+  const double actual_var = std::max(0.05, actual_ms - fixed_ms);
+  const double obs_ratio = std::clamp(actual_var / expected_var_ms, 0.5, 10.0);
+  const double est_cpu_ms =
+      expected_cpu_ms * std::max(1.0, rt->cpu_slowdown_ema);
+
+  if (rt->gpu_state == "probe") {
+    ++rt->total_gpu_probes;
+    bool recovered = obs_ratio <= cfg.gpu_recovery_threshold;
+    if (!recovered && cfg.gpu_fallback_mode == "cost_aware" &&
+        expected_cpu_ms > 0.0) {
+      recovered = (fixed_ms + expected_var_ms * obs_ratio) < est_cpu_ms * 0.85;
+    }
+    if (recovered) {
+      rt->gpu_slowdown_ema = obs_ratio;
+      rt->gpu_state = "healthy";
+      rt->gpu_backoff_level = 0;
+      ++rt->total_gpu_recoveries;
+    } else {
+      rt->gpu_slowdown_ema = std::clamp(
+          std::max(obs_ratio, cfg.gpu_degraded_threshold), 0.5, 10.0);
+      EnterGpuDegraded(rt, now_s, /*increment_backoff=*/true);
+    }
+    return true;
+  }
+
+  const double a = cfg.gpu_ema_alpha;
+  rt->gpu_slowdown_ema =
+      std::clamp(a * obs_ratio + (1.0 - a) * rt->gpu_slowdown_ema, 0.5, 10.0);
+  const bool gpu_worse =
+      (cfg.gpu_fallback_mode != "cost_aware" || expected_cpu_ms <= 0.0)
+          ? true
+          : ((fixed_ms + expected_var_ms * rt->gpu_slowdown_ema) >= est_cpu_ms);
+  if (rt->gpu_slowdown_ema >= cfg.gpu_degraded_threshold && gpu_worse) {
+    EnterGpuDegraded(rt, now_s, /*increment_backoff=*/false);
+  }
+  return true;
+}
+
+inline void AccumulateVkBatchOp(VkBatchAccum *batch, const NativeOp &op,
+                                Clock::time_point start_tp, bool enable_ema,
+                                bool gpu_busy_now) {
+  if (batch->op_count == 0) {
+    batch->start_tp = start_tp;
+    batch->expected_var_ms = 0.0;
+    batch->expected_cpu_ms = 0.0;
+    batch->fixed_ms = 0.0;
+    batch->valid = true;
+  }
+  ++batch->op_count;
+  if (!op.cost.calibrated || !enable_ema || gpu_busy_now) {
+    batch->valid = false;
+  } else {
+    batch->expected_var_ms += op.cost.vk_full_ms;
+    batch->expected_cpu_ms += op.cost.cpu_base_ms;
+    batch->fixed_ms = std::max(batch->fixed_ms, op.cost.vk_fixed_ms);
+  }
+}
+
+inline bool FinishVkBatch(const RuntimeConfig &cfg, RuntimeState *rt,
+                          VkBatchAccum *batch, Clock::time_point end_tp,
+                          double now_s, double vk_batch_scale,
+                          double cpu_batch_scale, bool update_gpu_ema,
+                          bool gpu_busy_now) {
+  const Clock::time_point start_tp = batch->start_tp;
+  double exp_var = batch->expected_var_ms;
+  double exp_cpu = batch->expected_cpu_ms;
+  const double fixed = batch->fixed_ms;
+  const int64_t op_count = batch->op_count;
+  const bool valid = batch->valid;
+  batch->Clear();
+  if (op_count >= 2) {
+    exp_var *= vk_batch_scale;
+    exp_cpu *= cpu_batch_scale;
+  }
+  if (update_gpu_ema && cfg.enable_batch_gpu_ema && valid && op_count > 0) {
+    const double actual_batch_ms = std::max(
+        0.0,
+        std::chrono::duration<double, std::milli>(end_tp - start_tp).count());
+    return ApplyGpuObservation(cfg, rt, exp_var, fixed, exp_cpu,
+                               actual_batch_ms, now_s, gpu_busy_now);
+  }
+  return false;
 }
 
 inline void EnterGpuSticky(RuntimeState *rt, double now_s,
@@ -389,7 +551,8 @@ PeekStartDevice(const RuntimeConfig &cfg, const RuntimeState &rt,
     if (CooldownReadyForProbe(cfg, rt, now_s, rt.sticky_ops_done)) {
       return {"cpu", ""};
     }
-    if (ShouldKeepSmallOpOnCpu(cfg, rt, eff_policy, op.cost,
+    if (rt.gpu_state != "probe" &&
+        ShouldKeepSmallOpOnCpu(cfg, rt, eff_policy, op.cost,
                                in_active_gpu_batch)) {
       return {"cpu", ""};
     }
@@ -435,8 +598,40 @@ public:
     if (auto opt = rt_map.Get(ffi::String("gpu_degraded_threshold"))) {
       rt_cfg_.gpu_degraded_threshold = opt->cast<double>();
     }
+    if (auto opt = rt_map.Get(ffi::String("gpu_recovery_threshold"))) {
+      rt_cfg_.gpu_recovery_threshold = opt->cast<double>();
+    } else {
+      rt_cfg_.gpu_recovery_threshold =
+          std::min(1.8, 1.0 + 0.5 * (rt_cfg_.gpu_degraded_threshold - 1.0));
+    }
+    if (auto opt = rt_map.Get(ffi::String("gpu_cooldown_ms"))) {
+      rt_cfg_.gpu_cooldown_ms = std::max(0.0, opt->cast<double>());
+    }
+    if (auto opt = rt_map.Get(ffi::String("max_gpu_cooldown_ms"))) {
+      rt_cfg_.max_gpu_cooldown_ms =
+          std::max(rt_cfg_.gpu_cooldown_ms, opt->cast<double>());
+    }
+    if (auto opt = rt_map.Get(ffi::String("gpu_ema_alpha"))) {
+      rt_cfg_.gpu_ema_alpha = std::clamp(opt->cast<double>(), 1e-6, 1.0);
+    }
     if (auto opt = rt_map.Get(ffi::String("min_gpu_ema_vk_ms"))) {
       rt_cfg_.min_gpu_ema_vk_ms = std::max(0.0, opt->cast<double>());
+    }
+    if (auto opt = rt_map.Get(ffi::String("enable_batch_gpu_ema"))) {
+      rt_cfg_.enable_batch_gpu_ema = opt->cast<bool>();
+    }
+    if (auto opt = rt_map.Get(ffi::String("enable_gpu_recovery"))) {
+      rt_cfg_.enable_gpu_recovery = opt->cast<bool>();
+    }
+    if (auto opt = rt_map.Get(ffi::String("gpu_fallback_mode"))) {
+      rt_cfg_.gpu_fallback_mode = std::string(opt->cast<ffi::String>());
+    }
+    if (auto opt = rt_map.Get(ffi::String("max_vulkan_batch_expected_ms"))) {
+      if (opt->type_index() != ffi::TypeIndex::kTVMFFINone) {
+        rt_cfg_.has_max_vulkan_batch_expected_ms = true;
+        rt_cfg_.max_vulkan_batch_expected_ms =
+            std::max(0.0, opt->cast<double>());
+      }
     }
     if (auto opt = rt_map.Get(ffi::String("batch_vulkan_ops"))) {
       rt_cfg_.batch_vulkan_ops = opt->cast<bool>();
@@ -699,6 +894,9 @@ public:
     RuntimeState rt;
     rt.state =
         std::string(run_cfg.Get(ffi::String("state"))->cast<ffi::String>());
+    if (auto opt = run_cfg.Get(ffi::String("gpu_state"))) {
+      rt.gpu_state = std::string(opt->cast<ffi::String>());
+    }
     rt.cpu_slowdown_ema =
         run_cfg.Get(ffi::String("cpu_slowdown_ema"))->cast<double>();
     rt.gpu_slowdown_ema =
@@ -715,6 +913,12 @@ public:
         run_cfg.Get(ffi::String("backoff_level"))->cast<int64_t>();
     rt.healthy_probe_streak =
         run_cfg.Get(ffi::String("healthy_probe_streak"))->cast<int64_t>();
+    if (auto opt = run_cfg.Get(ffi::String("gpu_degraded_ts"))) {
+      rt.gpu_degraded_ts = opt->cast<double>();
+    }
+    if (auto opt = run_cfg.Get(ffi::String("gpu_backoff_level"))) {
+      rt.gpu_backoff_level = opt->cast<int64_t>();
+    }
     rt.pending_vulkan_sync =
         run_cfg.Get(ffi::String("pending_vulkan_sync"))->cast<bool>();
     rt.total_ops_executed =
@@ -725,6 +929,15 @@ public:
         run_cfg.Get(ffi::String("total_preemptions"))->cast<int64_t>();
     rt.total_recoveries =
         run_cfg.Get(ffi::String("total_recoveries"))->cast<int64_t>();
+    if (auto opt = run_cfg.Get(ffi::String("total_gpu_degradations"))) {
+      rt.total_gpu_degradations = opt->cast<int64_t>();
+    }
+    if (auto opt = run_cfg.Get(ffi::String("total_gpu_recoveries"))) {
+      rt.total_gpu_recoveries = opt->cast<int64_t>();
+    }
+    if (auto opt = run_cfg.Get(ffi::String("total_gpu_probes"))) {
+      rt.total_gpu_probes = opt->cast<int64_t>();
+    }
 
     const bool run_gpu_busy =
         run_cfg.Get(ffi::String("gpu_busy"))->cast<bool>();
@@ -740,6 +953,18 @@ public:
         run_cfg.Get(ffi::String("overlap_gpu"))->cast<bool>();
     const bool return_records =
         run_cfg.Get(ffi::String("return_op_records"))->cast<bool>();
+    double vk_batch_scale = 1.0;
+    if (auto opt = run_cfg.Get(ffi::String("vk_batch_scale"))) {
+      if (opt->type_index() != ffi::TypeIndex::kTVMFFINone) {
+        vk_batch_scale = std::clamp(opt->cast<double>(), 0.1, 4.0);
+      }
+    }
+    double cpu_batch_scale = 1.0;
+    if (auto opt = run_cfg.Get(ffi::String("cpu_batch_scale"))) {
+      if (opt->type_index() != ffi::TypeIndex::kTVMFFINone) {
+        cpu_batch_scale = std::clamp(opt->cast<double>(), 0.1, 4.0);
+      }
+    }
 
     const PolicyConfig runtime_policy =
         ParsePolicyMap(run_cfg.Get(ffi::String("runtime_policy"))
@@ -878,6 +1103,7 @@ public:
     int64_t num_probes = 0;
     double flush_ms = 0.0;
     ffi::Array<ffi::Any> records_arr;
+    VkBatchAccum vk_batch;
 
     struct FlushGuard {
       int32_t device_id;
@@ -941,9 +1167,19 @@ public:
           (gpu_busy_ptr != nullptr && LoadVolatileInt32(gpu_busy_ptr) != 0);
       const bool has_manual_override = ov.HasManualOverride();
 
+      if (!op_gpu_busy_now) {
+        if (rt.gpu_state == "degraded" && rt_cfg_.enable_gpu_recovery &&
+            GpuCooldownReadyForProbe(rt_cfg_, rt, now_s)) {
+          rt.gpu_state = "probe";
+        } else if (rt.gpu_state == "healthy" &&
+                   rt_cfg_.gpu_fallback_mode == "threshold" &&
+                   rt.gpu_slowdown_ema >= rt_cfg_.gpu_degraded_threshold) {
+          EnterGpuDegraded(&rt, now_s, /*increment_backoff=*/false);
+        }
+      }
+
       if (!has_manual_override) {
-        if (op_gpu_busy_now ||
-            rt.gpu_slowdown_ema >= rt_cfg_.gpu_degraded_threshold) {
+        if (op_gpu_busy_now || rt.gpu_state == "degraded") {
           if (rt.state != "cpu") {
             rt.state = "cpu";
             rt.sticky_ops_done = 0;
@@ -959,19 +1195,36 @@ public:
       const std::string state_before = rt.state;
 
       bool default_defer = false;
-      if (rt_cfg_.batch_vulkan_ops && idx + 1 < ops_.size() && !gpu_busy_now &&
-          rt.gpu_slowdown_ema < rt_cfg_.gpu_degraded_threshold &&
+      if (rt_cfg_.batch_vulkan_ops && idx + 1 < ops_.size() &&
           rt.state == "gpu_sticky") {
         const NativeOp &next_op = *ops_[idx + 1];
         const OpOverride &next_ov = op_overrides[idx + 1];
-        if (next_op.vk_available && !next_ov.HasManualOverride() &&
+        if (CanUseGpu(rt_cfg_, rt, next_op, op_gpu_busy_now) &&
+            !next_ov.HasManualOverride() &&
             !CooldownReadyForProbe(rt_cfg_, rt, now_s,
                                    rt.sticky_ops_done + 1)) {
           default_defer = true;
+          if (op.cost.calibrated) {
+            const double projected_var =
+                (vk_batch.expected_var_ms + op.cost.vk_full_ms) *
+                vk_batch_scale;
+            if (rt.gpu_state == "probe" &&
+                projected_var >= rt_cfg_.min_gpu_ema_vk_ms) {
+              default_defer = false;
+            } else if (rt_cfg_.has_max_vulkan_batch_expected_ms &&
+                       projected_var >= rt_cfg_.max_vulkan_batch_expected_ms) {
+              default_defer = false;
+            }
+          }
         }
       }
       const bool defer_vulkan_sync =
           ov.has_defer_vulkan_sync ? ov.defer_vulkan_sync : default_defer;
+
+      if (op.cost.calibrated && eff_policy.enable_online_gpu_ema &&
+          rt.gpu_state != "probe") {
+        op.cost.gpu_slowdown_ema = std::clamp(rt.gpu_slowdown_ema, 0.5, 10.0);
+      }
 
       std::string start_dev;
       std::string reason_override;
@@ -990,13 +1243,12 @@ public:
       if (start_dev == "cpu" && rt.pending_vulkan_sync) {
         const auto f0 = Clock::now();
         SyncVulkanUMA(rt_cfg_.vulkan_device_id);
+        const auto f1 = Clock::now();
         rt.pending_vulkan_sync = false;
-        flush_ms += std::chrono::duration<double, std::milli>(Clock::now() - f0)
-                        .count();
-      }
-
-      if (op.cost.calibrated && eff_policy.enable_online_gpu_ema) {
-        op.cost.gpu_slowdown_ema = std::clamp(rt.gpu_slowdown_ema, 0.5, 10.0);
+        flush_ms += std::chrono::duration<double, std::milli>(f1 - f0).count();
+        FinishVkBatch(rt_cfg_, &rt, &vk_batch, f1, virtual_clock_s(),
+                      vk_batch_scale, cpu_batch_scale,
+                      /*update_gpu_ema=*/!op_gpu_busy_now, op_gpu_busy_now);
       }
 
       const bool has_split_or_timer =
@@ -1007,7 +1259,8 @@ public:
       const bool had_pending_batch = rt.pending_vulkan_sync;
       const bool want_defer = defer_vulkan_sync && start_dev == "vulkan" &&
                               rt_cfg_.batch_vulkan_ops;
-      const bool update_gpu_ema = !(start_dev == "vulkan" && had_pending_batch);
+      const bool gpu_quarantined =
+          (!has_manual_override) && (rt.gpu_state == "degraded");
 
       // Telemetry counters populated for this op.
       int32_t cpu_tiles = 0;
@@ -1017,7 +1270,6 @@ public:
       bool preempted = false;
       bool deferred_sync_res = false;
       bool used_overlap = false;
-      bool gpu_ema_updated = false;
       double cpu_ms = 0.0;
       double vk_kernel_ms = 0.0;
       double trigger_time_ms = 0.0;
@@ -1038,19 +1290,40 @@ public:
         if (!want_defer) {
           SyncVulkanUMA(rt_cfg_.vulkan_device_id);
         }
+        const auto t_vk1 = Clock::now();
         vk_kernel_ms =
-            std::chrono::duration<double, std::milli>(Clock::now() - t_vk0)
-                .count();
+            std::chrono::duration<double, std::milli>(t_vk1 - t_vk0).count();
         gpu_tiles = op.total_tiles;
         deferred_sync_res = want_defer;
         trigger_reason =
             reason_override.empty() ? "direct_vulkan" : reason_override;
 
-        if (update_gpu_ema && !want_defer && op.cost.calibrated &&
-            eff_policy.enable_online_gpu_ema && !op_gpu_busy_now &&
-            op.cost.vk_full_ms >= rt_cfg_.min_gpu_ema_vk_ms) {
-          op.cost.UpdateGpuObservation(1.0, vk_kernel_ms);
-          gpu_ema_updated = true;
+        if (want_defer) {
+          AccumulateVkBatchOp(&vk_batch, op, t_vk0,
+                              eff_policy.enable_online_gpu_ema,
+                              op_gpu_busy_now);
+          rt.pending_vulkan_sync = true;
+        } else if (had_pending_batch) {
+          AccumulateVkBatchOp(&vk_batch, op, t_vk0,
+                              eff_policy.enable_online_gpu_ema,
+                              op_gpu_busy_now);
+          rt.pending_vulkan_sync = false;
+          FinishVkBatch(rt_cfg_, &rt, &vk_batch, t_vk1, virtual_clock_s(),
+                        vk_batch_scale, cpu_batch_scale,
+                        /*update_gpu_ema=*/true, op_gpu_busy_now);
+        } else {
+          rt.pending_vulkan_sync = false;
+          vk_batch.Clear();
+          if (op.cost.calibrated && eff_policy.enable_online_gpu_ema &&
+              !op_gpu_busy_now) {
+            if (ApplyGpuObservation(rt_cfg_, &rt, op.cost.vk_full_ms,
+                                    op.cost.vk_fixed_ms, op.cost.cpu_base_ms,
+                                    vk_kernel_ms, virtual_clock_s(),
+                                    op_gpu_busy_now)) {
+              op.cost.gpu_slowdown_ema = rt.gpu_slowdown_ema;
+              ++op.cost.num_gpu_observations;
+            }
+          }
         }
       } else {
         std::string bypass_reason;
@@ -1058,6 +1331,8 @@ public:
             !ov.has_tile_split && !ov.has_k_split) {
           if (op_gpu_busy_now && eff_policy.gpu_busy_penalty_ms >= 1e5) {
             bypass_reason = "bypass_gpu_busy";
+          } else if (gpu_quarantined) {
+            bypass_reason = "bypass_gpu_degraded";
           } else if (op.cost.calibrated &&
                      op.cost.cpu_base_ms < eff_policy.min_cpu_ms_for_handoff &&
                      op.cost.cpu_base_ms <=
@@ -1190,7 +1465,9 @@ public:
                     op.cost.calibrated ? op.cost.vk_fixed_ms : 0.0;
                 mcfg.vk_full_ms = op.cost.calibrated ? op.cost.vk_full_ms : 0.0;
                 mcfg.gpu_slowdown_ema =
-                    op.cost.calibrated ? op.cost.gpu_slowdown_ema : 1.0;
+                    (rt.gpu_state == "probe")
+                        ? 1.0
+                        : (op.cost.calibrated ? op.cost.gpu_slowdown_ema : 1.0);
               }
             }
             if (op.multicore_enabled) {
@@ -1300,6 +1577,8 @@ public:
           TVM_FFI_CHECK(op.vk_available, RuntimeError)
               << "Vulkan device is unavailable for handoff of " << gpu_tiles
               << " remaining tiles on op '" << op.name << "'";
+          rt.pending_vulkan_sync = false;
+          vk_batch.Clear();
           if (has_mon_tel && mon_tel.overlapped_gpu) {
             vk_kernel_ms = mon_tel.vk_kernel_ms;
           } else {
@@ -1322,7 +1601,7 @@ public:
                     .count();
           }
 
-          if (update_gpu_ema && use_exec_policy && op.cost.calibrated &&
+          if (use_exec_policy && op.cost.calibrated &&
               eff_policy.enable_online_gpu_ema && !op_gpu_busy_now) {
             const int64_t done_steps =
                 static_cast<int64_t>(cpu_tiles) * op.num_k_steps + completed_k;
@@ -1332,9 +1611,14 @@ public:
                 static_cast<double>(op.total_steps);
             const double expected_vk_ms =
                 op.cost.vk_full_ms * std::min(1.0, rem_frac);
-            if (expected_vk_ms >= rt_cfg_.min_gpu_ema_vk_ms) {
-              op.cost.UpdateGpuObservation(rem_frac, vk_kernel_ms);
-              gpu_ema_updated = true;
+            const double expected_cpu_ms =
+                op.cost.cpu_base_ms * std::min(1.0, rem_frac);
+            if (ApplyGpuObservation(rt_cfg_, &rt, expected_vk_ms,
+                                    op.cost.vk_fixed_ms, expected_cpu_ms,
+                                    vk_kernel_ms, virtual_clock_s(),
+                                    op_gpu_busy_now)) {
+              op.cost.gpu_slowdown_ema = rt.gpu_slowdown_ema;
+              ++op.cost.num_gpu_observations;
             }
           }
         }
@@ -1361,20 +1645,11 @@ public:
         }
       }
 
-      if (deferred_sync_res) {
-        rt.pending_vulkan_sync = true;
-      } else if (start_dev == "vulkan" || preempted) {
-        rt.pending_vulkan_sync = false;
-      }
-
       ++rt.total_ops_executed;
       if (start_dev == "vulkan") {
         ++rt.sticky_ops_done;
         ++rt.total_gpu_sticky_ops;
         ++num_sticky;
-        if (gpu_ema_updated) {
-          rt.gpu_slowdown_ema = op.cost.gpu_slowdown_ema;
-        }
       } else {
         if (preempted) {
           ++num_preempted;
@@ -1416,9 +1691,6 @@ public:
               std::clamp(rt_cfg_.ema_alpha * obs_cpu_slow +
                              (1.0 - rt_cfg_.ema_alpha) * rt.cpu_slowdown_ema,
                          1.0, 20.0);
-        }
-        if (gpu_ema_updated) {
-          rt.gpu_slowdown_ema = op.cost.gpu_slowdown_ema;
         }
         if (preempted_for_congestion) {
           ++rt.total_preemptions;
@@ -1530,11 +1802,17 @@ public:
     // Ensure pending GPU batch is flushed before computing total_ms and
     // returning CPU-coherent buffers.
     if (rt.pending_vulkan_sync) {
+      const bool end_gpu_busy =
+          run_gpu_busy ||
+          (gpu_busy_ptr != nullptr && LoadVolatileInt32(gpu_busy_ptr) != 0);
       const auto f0 = Clock::now();
       SyncVulkanUMA(rt_cfg_.vulkan_device_id);
+      const auto f1 = Clock::now();
       rt.pending_vulkan_sync = false;
-      flush_ms +=
-          std::chrono::duration<double, std::milli>(Clock::now() - f0).count();
+      flush_ms += std::chrono::duration<double, std::milli>(f1 - f0).count();
+      FinishVkBatch(rt_cfg_, &rt, &vk_batch, f1, virtual_clock_s(),
+                    vk_batch_scale, cpu_batch_scale,
+                    /*update_gpu_ema=*/!end_gpu_busy, end_gpu_busy);
     }
     const double total_ms =
         std::chrono::duration<double, std::milli>(Clock::now() - t_run_start)
@@ -1557,6 +1835,7 @@ public:
     res.Set("num_gpu_sticky_ops", num_sticky);
     res.Set("num_cpu_probe_ops", num_probes);
     res.Set("state", ffi::String(rt.state));
+    res.Set("gpu_state", ffi::String(rt.gpu_state));
     res.Set("cpu_slowdown_ema", rt.cpu_slowdown_ema);
     res.Set("gpu_slowdown_ema", rt.gpu_slowdown_ema);
     res.Set("consecutive_preemptions", rt.consecutive_preemptions);
@@ -1565,17 +1844,168 @@ public:
     res.Set("sticky_enter_ts", rt.sticky_enter_ts);
     res.Set("backoff_level", rt.backoff_level);
     res.Set("healthy_probe_streak", rt.healthy_probe_streak);
+    res.Set("gpu_degraded_ts", rt.gpu_degraded_ts);
+    res.Set("gpu_backoff_level", rt.gpu_backoff_level);
     res.Set("pending_vulkan_sync", rt.pending_vulkan_sync);
     res.Set("total_ops_executed", rt.total_ops_executed);
     res.Set("total_gpu_sticky_ops", rt.total_gpu_sticky_ops);
     res.Set("total_preemptions", rt.total_preemptions);
     res.Set("total_recoveries", rt.total_recoveries);
+    res.Set("total_gpu_degradations", rt.total_gpu_degradations);
+    res.Set("total_gpu_recoveries", rt.total_gpu_recoveries);
+    res.Set("total_gpu_probes", rt.total_gpu_probes);
     res.Set("op_gpu_emas", op_gpu_emas);
     res.Set("op_gpu_obs", op_gpu_obs);
     if (return_records) {
       res.Set("records", records_arr);
     }
     return res;
+  }
+
+  ffi::Map<ffi::String, ffi::Any>
+  BenchmarkBackends(const ffi::Map<ffi::String, ffi::Any> &cfg) {
+    std::lock_guard<std::mutex> lock(run_mu_);
+    int32_t req_num_cpu_threads = 0;
+    if (auto opt = cfg.Get(ffi::String("num_cpu_threads"))) {
+      if (opt->type_index() != ffi::TypeIndex::kTVMFFINone) {
+        req_num_cpu_threads = opt->cast<int32_t>();
+      }
+    }
+    int32_t warmup = 1;
+    if (auto opt = cfg.Get(ffi::String("warmup"))) {
+      if (opt->type_index() != ffi::TypeIndex::kTVMFFINone) {
+        warmup = std::max<int32_t>(0, opt->cast<int32_t>());
+      }
+    }
+    int32_t runs = 2;
+    if (auto opt = cfg.Get(ffi::String("runs"))) {
+      if (opt->type_index() != ffi::TypeIndex::kTVMFFINone) {
+        runs = std::max<int32_t>(1, opt->cast<int32_t>());
+      }
+    }
+
+    std::vector<SavedScalar> saved_scalars;
+    struct ScalarGuard {
+      std::vector<std::unique_ptr<NativeOp>> *ops;
+      std::vector<SavedScalar> *saved;
+      ~ScalarGuard() {
+        for (auto it = saved->rbegin(); it != saved->rend(); ++it) {
+          NativeOp &op = *((*ops)[it->op_idx]);
+          op.cpu_argv[it->param_idx] = it->cpu_u64;
+          op.vk_call_hold[it->param_idx] = it->vk_val;
+        }
+      }
+    } scalar_guard{&ops_, &saved_scalars};
+
+    if (auto opt_sc = cfg.Get(ffi::String("scalars"))) {
+      if (opt_sc->type_index() != ffi::TypeIndex::kTVMFFINone) {
+        const auto sc_map = opt_sc->cast<ffi::Map<ffi::String, ffi::Any>>();
+        for (const auto &kv : sc_map) {
+          auto it = global_scalar_targets_.find(std::string(kv.first));
+          if (it == global_scalar_targets_.end()) {
+            continue;
+          }
+          for (const auto &target : it->second) {
+            const int32_t op_idx = target.first;
+            const int32_t pidx = target.second;
+            NativeOp &op = *ops_[op_idx];
+            saved_scalars.push_back(SavedScalar{op_idx, pidx, op.cpu_argv[pidx],
+                                                op.vk_call_hold[pidx]});
+            EncodeScalarValue(op.param_dtypes[pidx], kv.second,
+                              &op.cpu_argv[pidx], &op.vk_call_hold[pidx]);
+          }
+        }
+      }
+    }
+
+    auto median_of = [](std::vector<double> &vals) -> double {
+      std::sort(vals.begin(), vals.end());
+      const size_t n = vals.size();
+      if (n == 0) {
+        return 0.0;
+      }
+      if (n % 2 == 1) {
+        return vals[n / 2];
+      }
+      return 0.5 * (vals[n / 2 - 1] + vals[n / 2]);
+    };
+
+    auto run_vk_full = [&]() -> double {
+      const auto t0 = Clock::now();
+      for (const auto &op_ptr : ops_) {
+        NativeOp &op = *op_ptr;
+        TVM_FFI_CHECK(op.vk_available, RuntimeError)
+            << "Vulkan device is unavailable for op '" << op.name << "'";
+        DispatchVulkanOp(op, /*cpu_tiles=*/0, /*tail_start=*/0,
+                         /*gpu_tiles=*/op.total_tiles, /*completed_k=*/0,
+                         /*num_resume=*/0);
+      }
+      SyncVulkanUMA(rt_cfg_.vulkan_device_id);
+      return std::chrono::duration<double, std::milli>(Clock::now() - t0)
+          .count();
+    };
+
+    auto run_cpu_full = [&]() -> double {
+      const auto t0 = Clock::now();
+      for (const auto &op_ptr : ops_) {
+        NativeOp &op = *op_ptr;
+        op.ctrl.flag = 0;
+        op.ctrl.completed = 0;
+        op.ctrl.next_tile = 0;
+        op.ctrl.completed_k = 0;
+        op.ctrl.progress = 0;
+        const int32_t active_threads = req_num_cpu_threads > 0
+                                           ? req_num_cpu_threads
+                                           : op.default_num_cpu_threads;
+        if (!op.ctrl.worker_state.empty()) {
+          for (int32_t t = 0; t < active_threads; ++t) {
+            op.ctrl.worker_state[t * 2 + 0] = -1;
+            op.ctrl.worker_state[t * 2 + 1] = 0;
+          }
+        }
+        op.cpu_argv[op.cpu_tile_end_idx] =
+            static_cast<uint64_t>(op.total_tiles);
+        if (op.k_split_tile_idx >= 0) {
+          op.cpu_argv[op.k_split_tile_idx] =
+              static_cast<uint64_t>(static_cast<int64_t>(-1));
+          op.cpu_argv[op.k_split_step_idx] =
+              static_cast<uint64_t>(op.num_k_steps);
+        }
+        if (op.active_threads_idx >= 0) {
+          op.cpu_argv[op.active_threads_idx] =
+              static_cast<uint64_t>(active_threads);
+        }
+        const int32_t rc = op.cpu_argv_fn(op.cpu_argv.data());
+        TVM_FFI_CHECK_EQ(rc, 0, RuntimeError)
+            << "CPU kernel returned non-zero status " << rc << " for op '"
+            << op.name << "'";
+      }
+      return std::chrono::duration<double, std::milli>(Clock::now() - t0)
+          .count();
+    };
+
+    for (int32_t w = 0; w < warmup; ++w) {
+      run_vk_full();
+    }
+    std::vector<double> vk_samples;
+    vk_samples.reserve(static_cast<size_t>(runs));
+    for (int32_t r = 0; r < runs; ++r) {
+      vk_samples.push_back(run_vk_full());
+    }
+
+    for (int32_t w = 0; w < warmup; ++w) {
+      run_cpu_full();
+    }
+    std::vector<double> cpu_samples;
+    cpu_samples.reserve(static_cast<size_t>(runs));
+    for (int32_t r = 0; r < runs; ++r) {
+      cpu_samples.push_back(run_cpu_full());
+    }
+
+    ffi::Map<ffi::String, ffi::Any> out;
+    out.Set("vk_batch_ms", median_of(vk_samples));
+    out.Set("cpu_batch_ms", median_of(cpu_samples));
+    return out;
   }
 
 private:
@@ -1664,6 +2094,21 @@ RunPipeline(int64_t pipeline_id, ffi::Map<ffi::String, ffi::Any> run_cfg) {
   return pipeline->Run(run_cfg);
 }
 
+ffi::Map<ffi::String, ffi::Any>
+BenchmarkPipelineBackends(int64_t pipeline_id,
+                          ffi::Map<ffi::String, ffi::Any> cfg) {
+  std::shared_ptr<NativePipeline> pipeline;
+  {
+    auto &registry = GetPipelineRegistry();
+    std::lock_guard<std::mutex> lock(registry.mu);
+    auto it = registry.pipelines.find(pipeline_id);
+    TVM_FFI_CHECK(it != registry.pipelines.end(), ValueError)
+        << "Unknown handoff pipeline_id: " << pipeline_id;
+    pipeline = it->second;
+  }
+  return pipeline->BenchmarkBackends(cfg);
+}
+
 void DestroyPipeline(int64_t pipeline_id) {
   std::shared_ptr<NativePipeline> dropped;
   {
@@ -1685,6 +2130,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       .def("tl.handoff.create_pipeline", CreatePipeline)
       .def("tl.handoff.update_pipeline_op_cost", UpdatePipelineOpCost)
       .def("tl.handoff.run_pipeline", RunPipeline)
+      .def("tl.handoff.benchmark_pipeline_backends", BenchmarkPipelineBackends)
       .def("tl.handoff.destroy_pipeline", DestroyPipeline);
 }
 
