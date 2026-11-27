@@ -23,6 +23,56 @@ def _seq_or_single(stmts: Sequence[tirx.Stmt]) -> tirx.Stmt:
     return stmt_list[0] if len(stmt_list) == 1 else tirx.SeqStmt(stmt_list)
 
 
+def _total_tiles(parsed: _ParsedKernelAST) -> int:
+    total = 1
+    for ax in parsed.axes:
+        total *= ax.extent
+    return total
+
+
+def _substitute_kloop_body(
+    red: _ParsedReductionAST,
+    grid_vmap: dict[tirx.Var, tirx.PrimExpr],
+) -> tuple[tirx.Var, tirx.Stmt]:
+    ko_var = tirx.Var("ko_tile", red.k_for.loop_var.dtype)
+    k_vmap = {**grid_vmap, red.k_for.loop_var: _cast_if_needed(red.k_for.loop_var.dtype, ko_var)}
+    return ko_var, tirx.stmt_functor.substitute(red.k_for.body, k_vmap)
+
+
+def _build_kloop_while_cond(
+    cur_k_load: tirx.PrimExpr,
+    max_k_var: tirx.Var,
+    flag_load: tirx.PrimExpr,
+    k_check_stride: int,
+) -> tirx.PrimExpr:
+    zero = tirx.IntImm("int32", 0)
+    if k_check_stride == 1:
+        return tirx.And(cur_k_load < max_k_var, flag_load == zero)
+    k_stride_imm = tirx.IntImm("int32", k_check_stride)
+    return tirx.And(
+        cur_k_load < max_k_var,
+        tirx.Or(tirx.truncmod(cur_k_load, k_stride_imm) != zero, flag_load == zero),
+    )
+
+
+def _build_vulkan_kloop_for(
+    red: _ParsedReductionAST,
+    grid_vmap: dict[tirx.Var, tirx.PrimExpr],
+    k0_var: tirx.Var,
+) -> tirx.For:
+    zero = tirx.IntImm("int32", 0)
+    kt_imm = tirx.IntImm("int32", red.info.num_k_steps)
+    ko_rel_var = tirx.Var("ko_rel", "int32")
+    ko_var, k_body_sub = _substitute_kloop_body(red, grid_vmap)
+    k_for_body = tirx.SeqStmt(
+        [
+            tirx.Bind(ko_var, k0_var + ko_rel_var),
+            tirx.IfThenElse(tirx.And(ko_var >= zero, ko_var < kt_imm), k_body_sub, None),
+        ]
+    )
+    return tirx.For(ko_rel_var, zero, kt_imm - k0_var, tirx.ForKind.SERIAL, k_for_body)
+
+
 def _make_partial_state_buffers(
     red: _ParsedReductionAST,
     num_slots: int | None = None,
@@ -237,9 +287,7 @@ def make_cpu_preemptible_prim_func(func: tirx.PrimFunc) -> tirx.PrimFunc:
     the linearized tile loop in a ``tirx.While`` checking volatile ``preempt_flag[0] == 0``.
     """
     parsed = _unwrap_kernel_ast(func)
-    total_tiles = 1
-    for ax in parsed.axes:
-        total_tiles *= ax.extent
+    total_tiles = _total_tiles(parsed)
 
     tile_start = tirx.Var("tile_start", "int32")
     tile_end = tirx.Var("tile_end", "int32")
@@ -305,9 +353,7 @@ def make_vulkan_offset_prim_func(func: tirx.PrimFunc) -> tirx.PrimFunc:
     ``blockIdx.x`` to ``remaining_tiles`` so only ``G - k`` GPU workgroups are dispatched.
     """
     parsed = _unwrap_kernel_ast(func)
-    total_tiles = 1
-    for ax in parsed.axes:
-        total_tiles *= ax.extent
+    total_tiles = _total_tiles(parsed)
 
     tile_offset = tirx.Var("tile_offset", "int32")
     remaining_tiles = tirx.Var("remaining_tiles", "int32")
@@ -356,9 +402,7 @@ def make_cpu_kloop_preemptible_prim_func(
     if red is None:
         raise ValueError("PrimFunc does not have an identifiable T.clear -> serial K-loop -> epilogue structure")
 
-    total_tiles = 1
-    for ax in parsed.axes:
-        total_tiles *= ax.extent
+    total_tiles = _total_tiles(parsed)
     num_k = red.info.num_k_steps
 
     partial_handles, partial_bufs = _make_partial_state_buffers(red, num_slots=None)
@@ -390,9 +434,7 @@ def make_cpu_kloop_preemptible_prim_func(
     coord_binds, grid_vmap = _make_grid_coord_binds(parsed.axes, pid_var)
 
     max_k_var = tirx.Var("max_k", "int32")
-    ko_var = tirx.Var("ko_tile", red.k_for.loop_var.dtype)
-    k_vmap = {**grid_vmap, red.k_for.loop_var: _cast_if_needed(red.k_for.loop_var.dtype, ko_var)}
-    k_body_sub = tirx.stmt_functor.substitute(red.k_for.body, k_vmap)
+    ko_var, k_body_sub = _substitute_kloop_body(red, grid_vmap)
     guarded_k_body = tirx.IfThenElse(
         tirx.And(tirx.And(pid_var >= zero, pid_var < gt_imm), tirx.And(ko_var >= zero, ko_var < kt_imm)),
         k_body_sub,
@@ -425,14 +467,12 @@ def make_cpu_kloop_preemptible_prim_func(
     )
 
     cur_k_load = tirx.BufferLoad(cur_k_buf, [zero])
-    if k_check_stride == 1:
-        k_while_cond = tirx.And(cur_k_load < max_k_var, tirx.BufferLoad(preempt_flag_buf, [zero]) == zero)
-    else:
-        k_stride_imm = tirx.IntImm("int32", k_check_stride)
-        k_while_cond = tirx.And(
-            cur_k_load < max_k_var,
-            tirx.Or(tirx.truncmod(cur_k_load, k_stride_imm) != zero, tirx.BufferLoad(preempt_flag_buf, [zero]) == zero),
-        )
+    k_while_cond = _build_kloop_while_cond(
+        cur_k_load,
+        max_k_var,
+        tirx.BufferLoad(preempt_flag_buf, [zero]),
+        k_check_stride,
+    )
     k_while = tirx.While(k_while_cond, k_while_body)
 
     done_k_var = tirx.Var("done_k", "int32")
@@ -550,10 +590,7 @@ def make_vulkan_kloop_offset_prim_func(func: tirx.PrimFunc) -> tirx.PrimFunc:
     if red is None:
         raise ValueError("PrimFunc does not have an identifiable pre-loop init -> serial K-loop -> epilogue structure")
 
-    total_tiles = 1
-    for ax in parsed.axes:
-        total_tiles *= ax.extent
-    num_k = red.info.num_k_steps
+    total_tiles = _total_tiles(parsed)
 
     partial_handles, partial_bufs = _make_partial_state_buffers(red, num_slots=None)
     tile_offset = tirx.Var("tile_offset", "int32")
@@ -563,7 +600,6 @@ def make_vulkan_kloop_offset_prim_func(func: tirx.PrimFunc) -> tirx.PrimFunc:
     block_pid = tirx.Var("vk_block_pid", "int32")
     pid_var = tirx.Var("pid", "int32")
     zero = tirx.IntImm("int32", 0)
-    kt_imm = tirx.IntImm("int32", num_k)
     gt_imm = tirx.IntImm("int32", total_tiles)
 
     coord_binds, grid_vmap = _make_grid_coord_binds(parsed.axes, pid_var)
@@ -576,17 +612,7 @@ def make_vulkan_kloop_offset_prim_func(func: tirx.PrimFunc) -> tirx.PrimFunc:
     )
 
     k0_var = tirx.Var("k0_start", "int32")
-    ko_rel_var = tirx.Var("ko_rel", "int32")
-    ko_var = tirx.Var("ko_tile", red.k_for.loop_var.dtype)
-    k_vmap = {**grid_vmap, red.k_for.loop_var: _cast_if_needed(red.k_for.loop_var.dtype, ko_var)}
-    k_body_sub = tirx.stmt_functor.substitute(red.k_for.body, k_vmap)
-    k_for_body = tirx.SeqStmt(
-        [
-            tirx.Bind(ko_var, k0_var + ko_rel_var),
-            tirx.IfThenElse(tirx.And(ko_var >= zero, ko_var < kt_imm), k_body_sub, None),
-        ]
-    )
-    k_for = tirx.For(ko_rel_var, zero, kt_imm - k0_var, tirx.ForKind.SERIAL, k_for_body)
+    k_for = _build_vulkan_kloop_for(red, grid_vmap, k0_var)
 
     active_tile_stmt = tirx.SeqStmt(
         [
@@ -632,9 +658,7 @@ def make_cpu_multicore_preemptible_prim_func(func: tirx.PrimFunc) -> tirx.PrimFu
     a contiguous hole-free tail ``[min(next_tile[0], tile_end), total_tiles)`` for Vulkan.
     """
     parsed = _unwrap_kernel_ast(func)
-    total_tiles = 1
-    for ax in parsed.axes:
-        total_tiles *= ax.extent
+    total_tiles = _total_tiles(parsed)
 
     tile_end = tirx.Var("tile_end", "int32")
     next_tile_handle = tirx.Var("next_tile_handle", "handle")
@@ -739,9 +763,7 @@ def make_cpu_kloop_multicore_preemptible_prim_func(
     if red is None:
         raise ValueError("PrimFunc does not have an identifiable T.clear -> serial K-loop -> epilogue structure")
 
-    total_tiles = 1
-    for ax in parsed.axes:
-        total_tiles *= ax.extent
+    total_tiles = _total_tiles(parsed)
     num_k = red.info.num_k_steps
 
     partial_handles, partial_bufs = _make_partial_state_buffers(red, num_slots=num_slots)
@@ -778,9 +800,7 @@ def make_cpu_kloop_multicore_preemptible_prim_func(
     coord_binds, grid_vmap = _make_grid_coord_binds(parsed.axes, pid_var)
 
     max_k_var = tirx.Var("max_k", "int32")
-    ko_var = tirx.Var("ko_tile", red.k_for.loop_var.dtype)
-    k_vmap = {**grid_vmap, red.k_for.loop_var: _cast_if_needed(red.k_for.loop_var.dtype, ko_var)}
-    k_body_sub = tirx.stmt_functor.substitute(red.k_for.body, k_vmap)
+    ko_var, k_body_sub = _substitute_kloop_body(red, grid_vmap)
     guarded_k_body = tirx.IfThenElse(
         tirx.And(tirx.And(pid_var >= zero, pid_var < gt_imm), tirx.And(ko_var >= zero, ko_var < kt_imm)),
         k_body_sub,
@@ -822,14 +842,12 @@ def make_cpu_kloop_multicore_preemptible_prim_func(
     )
 
     cur_k_load = tirx.BufferLoad(cur_k_buf, [zero])
-    if k_check_stride == 1:
-        k_while_cond = tirx.And(cur_k_load < max_k_var, _atomic_load_i32(preempt_flag_buf) == zero)
-    else:
-        k_stride_imm = tirx.IntImm("int32", k_check_stride)
-        k_while_cond = tirx.And(
-            cur_k_load < max_k_var,
-            tirx.Or(tirx.truncmod(cur_k_load, k_stride_imm) != zero, _atomic_load_i32(preempt_flag_buf) == zero),
-        )
+    k_while_cond = _build_kloop_while_cond(
+        cur_k_load,
+        max_k_var,
+        _atomic_load_i32(preempt_flag_buf),
+        k_check_stride,
+    )
     k_while = tirx.While(k_while_cond, k_while_body)
 
     done_k_var = tirx.Var("done_k", "int32")
@@ -956,10 +974,7 @@ def make_vulkan_kloop_multicore_prim_func(func: tirx.PrimFunc, *, num_slots: int
     if red is None:
         raise ValueError("PrimFunc does not have an identifiable pre-loop init -> serial K-loop -> epilogue structure")
 
-    total_tiles = 1
-    for ax in parsed.axes:
-        total_tiles *= ax.extent
-    num_k = red.info.num_k_steps
+    total_tiles = _total_tiles(parsed)
 
     partial_handles, partial_bufs = _make_partial_state_buffers(red, num_slots=num_slots)
     resume_meta_handle = tirx.Var("resume_meta_handle", "handle")
@@ -978,7 +993,6 @@ def make_vulkan_kloop_multicore_prim_func(func: tirx.PrimFunc, *, num_slots: int
     zero = tirx.IntImm("int32", 0)
     one = tirx.IntImm("int32", 1)
     two = tirx.IntImm("int32", 2)
-    kt_imm = tirx.IntImm("int32", num_k)
     gt_imm = tirx.IntImm("int32", total_tiles)
 
     coord_binds, grid_vmap = _make_grid_coord_binds(parsed.axes, pid_var)
@@ -995,17 +1009,7 @@ def make_vulkan_kloop_multicore_prim_func(func: tirx.PrimFunc, *, num_slots: int
         init_states_stmt,
     )
 
-    ko_rel_var = tirx.Var("ko_rel", "int32")
-    ko_var = tirx.Var("ko_tile", red.k_for.loop_var.dtype)
-    k_vmap = {**grid_vmap, red.k_for.loop_var: _cast_if_needed(red.k_for.loop_var.dtype, ko_var)}
-    k_body_sub = tirx.stmt_functor.substitute(red.k_for.body, k_vmap)
-    k_for_body = tirx.SeqStmt(
-        [
-            tirx.Bind(ko_var, k0_var + ko_rel_var),
-            tirx.IfThenElse(tirx.And(ko_var >= zero, ko_var < kt_imm), k_body_sub, None),
-        ]
-    )
-    k_for = tirx.For(ko_rel_var, zero, kt_imm - k0_var, tirx.ForKind.SERIAL, k_for_body)
+    k_for = _build_vulkan_kloop_for(red, grid_vmap, k0_var)
 
     active_tile_stmt = tirx.SeqStmt(
         [

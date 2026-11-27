@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from dataclasses import dataclass
 import os
 import threading
@@ -167,6 +168,10 @@ _NATIVE_STOP_MONITOR_FN: Any = None
 _NATIVE_WARMUP_MONITOR_FN: Any = None
 _NATIVE_MONITOR_STATS_FN: Any = None
 
+_NATIVE_POOL_FNS_RESOLVED = False
+_NATIVE_PARALLEL_FOR_PTR_FN: Any = None
+_NATIVE_CPU_HW_INFO_FN: Any = None
+
 
 def _resolve_native_monitor_fns() -> tuple[Any, Any, Any, Any]:
     global _NATIVE_MONITOR_FNS_RESOLVED
@@ -211,17 +216,26 @@ def get_native_monitor_stats() -> dict[str, int]:
     return {str(k): int(v) for k, v in raw.items()}
 
 
+def _resolve_native_pool_fns() -> tuple[Any, Any]:
+    global _NATIVE_POOL_FNS_RESOLVED
+    global _NATIVE_PARALLEL_FOR_PTR_FN
+    global _NATIVE_CPU_HW_INFO_FN
+    if not _NATIVE_POOL_FNS_RESOLVED:
+        _NATIVE_PARALLEL_FOR_PTR_FN = tvm.ffi.get_global_func("tl.handoff.get_parallel_for_ptr", allow_missing=True)
+        _NATIVE_CPU_HW_INFO_FN = tvm.ffi.get_global_func("tl.handoff.cpu_hardware_info", allow_missing=True)
+        _NATIVE_POOL_FNS_RESOLVED = True
+    return _NATIVE_PARALLEL_FOR_PTR_FN, _NATIVE_CPU_HW_INFO_FN
+
+
 def has_native_handoff_pool() -> bool:
     """Return True if the C++17 persistent worker pool runtime is loaded."""
-    return (
-        tvm.ffi.get_global_func("tl.handoff.get_parallel_for_ptr", allow_missing=True) is not None
-        and tvm.ffi.get_global_func("tl.handoff.cpu_hardware_info", allow_missing=True) is not None
-    )
+    ptr_fn, hw_fn = _resolve_native_pool_fns()
+    return ptr_fn is not None and hw_fn is not None
 
 
 def get_handoff_parallel_for_ptr() -> int:
     """Return raw C function pointer ``TLHandoffParallelFor`` as an integer address."""
-    fn = tvm.ffi.get_global_func("tl.handoff.get_parallel_for_ptr", allow_missing=True)
+    fn, _ = _resolve_native_pool_fns()
     if fn is None:
         raise RuntimeError("Native handoff thread pool (tl.handoff.get_parallel_for_ptr) is not available; rebuild libtilelang")
     ptr = int(fn())
@@ -232,7 +246,7 @@ def get_handoff_parallel_for_ptr() -> int:
 
 def get_cpu_hardware_info() -> dict[str, int]:
     """Return CPU topology dictionary ``{'logical_cpus', 'p_cores', 'e_cores'}``."""
-    fn = tvm.ffi.get_global_func("tl.handoff.cpu_hardware_info", allow_missing=True)
+    _, fn = _resolve_native_pool_fns()
     if fn is not None:
         raw = fn()
         return {str(k): int(v) for k, v in raw.items()}
@@ -429,6 +443,7 @@ class HandoffMonitorHandle:
         self._native_session_id: int | None = None
         self._py_monitor: _PythonFallbackMonitor | None = None
         self._stopped = False
+        self.telemetry: MonitorTelemetry | None = None
 
         # Keep strong references to tensors whose raw data_ptr() is observed by C++.
         self._keepalive = (flag_tensor, progress_tensor, gpu_busy_flag, overlap_config, *keepalive_refs)
@@ -488,6 +503,17 @@ class HandoffMonitorHandle:
             )
             self._py_monitor.start()
 
+    def __enter__(self) -> HandoffMonitorHandle:
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc_val: Any, _exc_tb: Any) -> None:
+        self.stop()
+
+    def __del__(self) -> None:
+        if not getattr(self, "_stopped", True):
+            with suppress(Exception):
+                self.stop()
+
     def stop(self) -> MonitorTelemetry:
         """Stop the background monitor and collect telemetry before releasing tensor refs."""
         if self._stopped:
@@ -496,9 +522,10 @@ class HandoffMonitorHandle:
         try:
             if self._native_session_id is not None:
                 assert self._stop_fn is not None
-                raw = self._stop_fn(self._native_session_id)
+                session_id = self._native_session_id
                 self._native_session_id = None
-                return MonitorTelemetry(
+                raw = self._stop_fn(session_id)
+                telemetry = MonitorTelemetry(
                     triggered=bool(raw["triggered"]),
                     trigger_reason=str(raw["trigger_reason"]),
                     trigger_time_ms=float(raw["trigger_time_ms"]),
@@ -514,8 +541,12 @@ class HandoffMonitorHandle:
                     vk_kernel_ms=float(raw.get("vk_kernel_ms", 0.0)),
                     overlap_error=str(raw.get("overlap_error", "")),
                 )
+                self.telemetry = telemetry
+                return telemetry
             if self._py_monitor is not None:
-                return self._py_monitor.stop()
+                telemetry = self._py_monitor.stop()
+                self.telemetry = telemetry
+                return telemetry
             return MonitorTelemetry()
         finally:
             self._keepalive = ()

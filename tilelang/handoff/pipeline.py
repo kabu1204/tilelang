@@ -8,7 +8,6 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from .analysis import _to_int_shape
 from .executor import HandoffResult, PreemptiveTileHandoffExecutor
 from .scheduler import (
     AdaptiveHandoffPolicy,
@@ -48,6 +47,10 @@ class PipelineOpSpec:
     outputs: tuple[str, ...]
     scalars: dict[int, Any] = field(default_factory=dict)
     policy: AdaptiveHandoffPolicy | None = None
+    in_buf_indices: tuple[int, ...] = ()
+    out_indices: tuple[int, ...] = ()
+    scalar_name_to_idx: dict[str, int] = field(default_factory=dict)
+    n_params: int = 0
 
 
 @dataclass
@@ -210,6 +213,20 @@ class HandoffRuntime:
         elapsed_ms = (self._clock() - self._sticky_enter_ts) * 1000.0
         return elapsed_ms >= self._effective_cooldown_ms()
 
+    def _can_use_gpu(self, executor: PreemptiveTileHandoffExecutor, gpu_busy_now: bool) -> bool:
+        return not gpu_busy_now and self.gpu_slowdown_ema < self.gpu_degraded_threshold and executor.vulkan_device.exist
+
+    def _enter_gpu_sticky(self, *, increment_backoff: bool) -> None:
+        self.state = "gpu_sticky"
+        self._sticky_ops_done = 0
+        self._healthy_probe_streak = 0
+        self._consecutive_slow_ops = 0
+        if increment_backoff:
+            self._backoff_level += 1
+        else:
+            self._backoff_level = 0
+        self._sticky_enter_ts = self._clock()
+
     def _should_keep_small_op_on_cpu(
         self,
         policy: AdaptiveHandoffPolicy,
@@ -238,7 +255,7 @@ class HandoffRuntime:
     ) -> tuple[Literal["cpu", "vulkan"], str | None]:
         """Preview the start device for ``executor`` without mutating runtime state."""
         eff_policy = policy if policy is not None else self.policy
-        if gpu_busy or self.gpu_slowdown_ema >= self.gpu_degraded_threshold or not executor.vulkan_device.exist:
+        if not self._can_use_gpu(executor, gpu_busy):
             return "cpu", None
         if self.state == "gpu_sticky":
             if self._cooldown_ready_for_probe():
@@ -275,7 +292,11 @@ class HandoffRuntime:
         active_model = cost_model if cost_model is not None else executor.get_cost_model(exec_mode, num_cpu_threads)
         gpu_busy_now = gpu_busy or (gpu_busy_flag is not None and int(gpu_busy_flag[0].item()) != 0)
 
-        has_manual_override = any(run_kwargs.get(k) is not None for k in ("tile_split", "k_split", "preempt_after_ms", "start_device"))
+        has_manual_override = (
+            any(run_kwargs.get(k) is not None for k in ("tile_split", "k_split", "preempt_after_ms", "start_device"))
+            if run_kwargs
+            else False
+        )
 
         if not has_manual_override:
             if gpu_busy_now or self.gpu_slowdown_ema >= self.gpu_degraded_threshold:
@@ -290,10 +311,11 @@ class HandoffRuntime:
         state_before = self.state
 
         if has_manual_override:
-            explicit_start = run_kwargs.pop("start_device", "cpu")
-            start_dev: Literal["cpu", "vulkan"] = explicit_start
-            reason_override: str | None = run_kwargs.pop("trigger_reason_override", None)
+            forward_kwargs = dict(run_kwargs)
+            start_dev: Literal["cpu", "vulkan"] = forward_kwargs.pop("start_device", "cpu")
+            reason_override: str | None = forward_kwargs.pop("trigger_reason_override", None)
         else:
+            forward_kwargs = dict(run_kwargs) if run_kwargs else None
             start_dev, reason_override = self.peek_start_device(
                 executor,
                 use_uma=use_uma,
@@ -309,32 +331,50 @@ class HandoffRuntime:
         if active_model is not None and eff_policy.enable_online_gpu_ema:
             active_model.gpu_slowdown_ema = max(0.5, min(10.0, self.gpu_slowdown_ema))
 
-        forward_kwargs = dict(run_kwargs)
-        use_preempt_timer = forward_kwargs.get("preempt_after_ms") is not None
-        exec_policy = (
-            None
-            if (use_preempt_timer or forward_kwargs.get("tile_split") is not None or forward_kwargs.get("k_split") is not None)
-            else eff_policy
-        )
+        if forward_kwargs is not None and (
+            forward_kwargs.get("preempt_after_ms") is not None
+            or forward_kwargs.get("tile_split") is not None
+            or forward_kwargs.get("k_split") is not None
+        ):
+            exec_policy = None
+        else:
+            exec_policy = eff_policy
 
         had_pending_batch = self._pending_vulkan_sync
         want_defer = bool(defer_vulkan_sync and start_dev == "vulkan" and use_uma and self.batch_vulkan_ops)
-        result = executor.run(
-            *args,
-            use_prestaged=use_prestaged,
-            use_uma=use_uma,
-            policy=exec_policy,
-            cost_model=active_model,
-            gpu_busy=gpu_busy,
-            gpu_busy_flag=gpu_busy_flag,
-            num_cpu_threads=num_cpu_threads,
-            overlap_gpu=overlap_gpu,
-            start_device=start_dev,
-            defer_sync=want_defer,
-            trigger_reason_override=reason_override,
-            update_gpu_ema=not (start_dev == "vulkan" and had_pending_batch),
-            **forward_kwargs,
-        )
+        if forward_kwargs is None:
+            result = executor.run(
+                *args,
+                use_prestaged=use_prestaged,
+                use_uma=use_uma,
+                policy=exec_policy,
+                cost_model=active_model,
+                gpu_busy=gpu_busy,
+                gpu_busy_flag=gpu_busy_flag,
+                num_cpu_threads=num_cpu_threads,
+                overlap_gpu=overlap_gpu,
+                start_device=start_dev,
+                defer_sync=want_defer,
+                trigger_reason_override=reason_override,
+                update_gpu_ema=not (start_dev == "vulkan" and had_pending_batch),
+            )
+        else:
+            result = executor.run(
+                *args,
+                use_prestaged=use_prestaged,
+                use_uma=use_uma,
+                policy=exec_policy,
+                cost_model=active_model,
+                gpu_busy=gpu_busy,
+                gpu_busy_flag=gpu_busy_flag,
+                num_cpu_threads=num_cpu_threads,
+                overlap_gpu=overlap_gpu,
+                start_device=start_dev,
+                defer_sync=want_defer,
+                trigger_reason_override=reason_override,
+                update_gpu_ema=not (start_dev == "vulkan" and had_pending_batch),
+                **forward_kwargs,
+            )
 
         if result.deferred_vulkan_sync:
             self._pending_vulkan_sync = True
@@ -385,13 +425,13 @@ class HandoffRuntime:
                 elif (
                     preempted_for_congestion or small_op_stalled or (obs_cpu_slow is not None and obs_cpu_slow > self.sticky_exit_slowdown)
                 ):
-                    self._backoff_level += 1
-                    self._sticky_ops_done = 0
-                    self._healthy_probe_streak = 0
-                    self._sticky_enter_ts = self._clock()
-                    if not gpu_busy_now and self.gpu_slowdown_ema < self.gpu_degraded_threshold and executor.vulkan_device.exist:
-                        self.state = "gpu_sticky"
+                    if self._can_use_gpu(executor, gpu_busy_now):
+                        self._enter_gpu_sticky(increment_backoff=True)
                     else:
+                        self._backoff_level += 1
+                        self._sticky_ops_done = 0
+                        self._healthy_probe_streak = 0
+                        self._sticky_enter_ts = self._clock()
                         self.state = "cpu"
                 else:
                     self._healthy_probe_streak += 1
@@ -412,18 +452,8 @@ class HandoffRuntime:
                 if preempted_for_congestion:
                     self._consecutive_preemptions += 1
                     self._consecutive_slow_ops = 0
-                    if (
-                        self._consecutive_preemptions >= self.sticky_enter_preemptions
-                        and not gpu_busy_now
-                        and self.gpu_slowdown_ema < self.gpu_degraded_threshold
-                        and executor.vulkan_device.exist
-                    ):
-                        self.state = "gpu_sticky"
-                        self._sticky_ops_done = 0
-                        self._backoff_level = 0
-                        self._healthy_probe_streak = 0
-                        self._consecutive_slow_ops = 0
-                        self._sticky_enter_ts = self._clock()
+                    if self._consecutive_preemptions >= self.sticky_enter_preemptions and self._can_use_gpu(executor, gpu_busy_now):
+                        self._enter_gpu_sticky(increment_backoff=False)
                 elif not result.preempted and (result.trigger_reason != "bypass_small_op" or self.sticky_enter_slow_ops is not None):
                     if result.trigger_reason != "bypass_small_op":
                         self._consecutive_preemptions = 0
@@ -433,16 +463,9 @@ class HandoffRuntime:
                             if (
                                 self._consecutive_slow_ops >= self.sticky_enter_slow_ops
                                 and self.cpu_slowdown_ema >= self.sticky_enter_slowdown
-                                and not gpu_busy_now
-                                and self.gpu_slowdown_ema < self.gpu_degraded_threshold
-                                and executor.vulkan_device.exist
+                                and self._can_use_gpu(executor, gpu_busy_now)
                             ):
-                                self.state = "gpu_sticky"
-                                self._sticky_ops_done = 0
-                                self._backoff_level = 0
-                                self._healthy_probe_streak = 0
-                                self._consecutive_slow_ops = 0
-                                self._sticky_enter_ts = self._clock()
+                                self._enter_gpu_sticky(increment_backoff=False)
                         else:
                             self._consecutive_slow_ops = 0
 
@@ -480,6 +503,8 @@ class HandoffPipeline:
 
         self._uma_slots: dict[str, UMABufferPair] = {}
         self._cpu_slots: dict[str, Any] = {}
+        self._prepared_uma_args: list[list[Any]] = []
+        self._prepared_staging_args: list[list[Any]] = []
         self._uma_prepared: bool = False
         self._staging_prepared: bool = False
 
@@ -504,7 +529,8 @@ class HandoffPipeline:
     ) -> dict[int, Any]:
         if not scalars:
             return {}
-        name_to_idx = {str(p.name): idx for idx, p in enumerate(executor.orig_func.params)}
+        name_to_idx = executor._scalar_name_to_idx
+        param_specs = executor._param_specs
         out: dict[int, Any] = {}
         for key, val in scalars.items():
             if isinstance(key, int):
@@ -513,7 +539,7 @@ class HandoffPipeline:
                 idx = name_to_idx[key]
             else:
                 raise ValueError(f"Unknown scalar parameter key {key!r}")
-            if idx < 0 or idx >= len(executor._orig_params) or not executor._orig_params[idx].is_scalar():
+            if idx < 0 or idx >= len(param_specs) or not param_specs[idx].is_scalar:
                 raise ValueError(f"Parameter {key!r} (index {idx}) is not a scalar parameter")
             out[idx] = val
         return out
@@ -534,8 +560,8 @@ class HandoffPipeline:
         if executor.vulkan_device_id != self.vulkan_device_id:
             raise ValueError(f"Executor {name!r} targets vulkan:{executor.vulkan_device_id}, expected vulkan:{self.vulkan_device_id}")
 
-        in_buf_indices = [idx for idx, kp in enumerate(executor._orig_params) if not kp.is_scalar() and idx not in executor._out_idx_set]
-        out_indices = list(executor.grid_info.out_indices)
+        in_buf_indices = executor._in_buf_indices
+        out_indices = tuple(executor.grid_info.out_indices)
         if len(inputs) != len(in_buf_indices):
             raise ValueError(f"Op {name!r} expects {len(in_buf_indices)} buffer inputs, got {len(inputs)}")
         resolved_outputs = tuple(f"{name}_out_{i}" for i in range(len(out_indices))) if outputs is None else tuple(outputs)
@@ -543,17 +569,13 @@ class HandoffPipeline:
             raise ValueError(f"Op {name!r} expects {len(out_indices)} outputs, got {len(resolved_outputs)}")
 
         for tname, param_idx in zip(inputs, in_buf_indices):
-            buf = executor.orig_func.buffer_map[executor.orig_func.params[param_idx]]
-            shape = _to_int_shape(buf.shape)
-            dtype = str(buf.dtype)
-            self._register_tensor_meta(tname, shape, dtype)
+            ps = executor._param_specs[param_idx]
+            self._register_tensor_meta(tname, ps.shape, ps.dtype)
             self._consumed_roots.add(self._resolve_root(tname))
 
         for tname, param_idx in zip(resolved_outputs, out_indices):
-            buf = executor.orig_func.buffer_map[executor.orig_func.params[param_idx]]
-            shape = _to_int_shape(buf.shape)
-            dtype = str(buf.dtype)
-            self._register_tensor_meta(tname, shape, dtype)
+            ps = executor._param_specs[param_idx]
+            self._register_tensor_meta(tname, ps.shape, ps.dtype)
             if tname not in self._produced_set:
                 self._produced_set.add(tname)
                 self._produced_order.append(tname)
@@ -567,9 +589,15 @@ class HandoffPipeline:
                 outputs=resolved_outputs,
                 scalars=norm_scalars,
                 policy=policy,
+                in_buf_indices=in_buf_indices,
+                out_indices=out_indices,
+                scalar_name_to_idx=dict(executor._scalar_name_to_idx),
+                n_params=executor._n_total_params,
             )
         )
         self._op_names.add(name)
+        self._prepared_uma_args = []
+        self._prepared_staging_args = []
         self._uma_prepared = False
         self._staging_prepared = False
         return self
@@ -592,6 +620,8 @@ class HandoffPipeline:
             )
         self._register_tensor_meta(alias_name, new_shape, root_dtype)
         self._aliases[alias_name] = (root_name, new_shape)
+        self._prepared_uma_args = []
+        self._prepared_staging_args = []
         self._uma_prepared = False
         self._staging_prepared = False
         return self
@@ -603,16 +633,15 @@ class HandoffPipeline:
         global_scalars: dict[str, Any] | None,
         op_scalars: dict[int | str, Any] | None,
     ) -> dict[int, Any]:
-        ex = op.executor
         resolved: dict[int, Any] = {}
         if global_scalars:
-            for idx, param in enumerate(ex.orig_func.params):
-                if ex._orig_params[idx].is_scalar():
-                    pname = str(param.name)
-                    if pname in global_scalars:
-                        resolved[idx] = global_scalars[pname]
+            name_to_idx = op.scalar_name_to_idx or op.executor._scalar_name_to_idx
+            for pname, val in global_scalars.items():
+                idx = name_to_idx.get(pname)
+                if idx is not None:
+                    resolved[idx] = val
         if op_scalars:
-            resolved.update(cls._normalize_scalars(ex, op_scalars))
+            resolved.update(cls._normalize_scalars(op.executor, op_scalars))
         return resolved
 
     def _op_param_slots(
@@ -621,9 +650,8 @@ class HandoffPipeline:
         slot_map: dict[str, Any],
         scalar_overrides: dict[int, Any] | None = None,
     ) -> dict[int, Any]:
-        ex = op.executor
-        in_buf_indices = [idx for idx, kp in enumerate(ex._orig_params) if not kp.is_scalar() and idx not in ex._out_idx_set]
-        out_indices = list(ex.grid_info.out_indices)
+        in_buf_indices = op.in_buf_indices or op.executor._in_buf_indices
+        out_indices = op.out_indices or op.executor.grid_info.out_indices
         bindings: dict[int, Any] = {}
         for tname, idx in zip(op.inputs, in_buf_indices):
             bindings[idx] = slot_map[tname]
@@ -643,7 +671,7 @@ class HandoffPipeline:
         scalar_overrides: dict[int, Any] | None = None,
     ) -> list[Any]:
         bindings = self._op_param_slots(op, slot_map, scalar_overrides=scalar_overrides)
-        return [bindings[idx] for idx in range(len(op.executor._orig_params))]
+        return [bindings.get(ps.idx, ps.default_scalar) if ps.is_scalar else bindings[ps.idx] for ps in op.executor._param_specs]
 
     @staticmethod
     def _copy_if_needed(dst_tensor: Any, src_tensor: Any) -> None:
@@ -677,13 +705,18 @@ class HandoffPipeline:
                     raise KeyError(f"Unknown pipeline tensor {name!r}")
                 self._copy_if_needed(self._uma_slots[name].cpu_tensor, src)
 
+        prepared_args: list[list[Any]] = []
         for op in self._ops:
             bindings = self._op_param_slots(op, self._uma_slots)
             op.executor.bind_uma(bindings, warmup_vulkan=warmup_vulkan)
+            prepared_args.append(
+                [bindings.get(ps.idx, ps.default_scalar) if ps.is_scalar else bindings[ps.idx] for ps in op.executor._param_specs]
+            )
 
         if has_native_handoff_monitor():
             warmup_native_handoff_monitor()
 
+        self._prepared_uma_args = prepared_args
         self._uma_prepared = True
         return dict(self._uma_slots)
 
@@ -716,14 +749,15 @@ class HandoffPipeline:
                     raise KeyError(f"Unknown pipeline tensor {name!r}")
                 self._copy_if_needed(self._cpu_slots[name], src)
 
+        prepared_args = [self._op_call_args(op, self._cpu_slots) for op in self._ops]
         if warmup_vulkan:
-            for op in self._ops:
-                call_args = self._op_call_args(op, self._cpu_slots)
+            for op, call_args in zip(self._ops, prepared_args):
                 op.executor.warmup_vulkan(*call_args, use_uma=False)
 
         if has_native_handoff_monitor():
             warmup_native_handoff_monitor()
 
+        self._prepared_staging_args = prepared_args
         self._staging_prepared = True
         return dict(self._cpu_slots)
 
@@ -749,16 +783,21 @@ class HandoffPipeline:
         if self.use_uma:
             if not self._uma_prepared:
                 self.prepare_uma()
-            slot_map: dict[str, Any] = self._uma_slots
+            cached_args = self._prepared_uma_args
         else:
             if not self._staging_prepared:
                 self.prepare_staging()
-            slot_map = self._cpu_slots
+            cached_args = self._prepared_staging_args
 
         models: dict[str, HandoffCostModel] = {}
-        for op in self._ops:
-            scalar_overrides = self._resolve_op_scalar_overrides(op, scalars, None)
-            call_args = self._op_call_args(op, slot_map, scalar_overrides=scalar_overrides)
+        for idx, op in enumerate(self._ops):
+            call_args = cached_args[idx]
+            if scalars:
+                scalar_overrides = self._resolve_op_scalar_overrides(op, scalars, None)
+                if scalar_overrides:
+                    call_args = list(call_args)
+                    for s_idx, s_val in scalar_overrides.items():
+                        call_args[s_idx] = s_val
             models[op.name] = op.executor.calibrate(
                 *call_args,
                 use_uma=self.use_uma,
@@ -818,7 +857,7 @@ class HandoffPipeline:
         if self.use_uma:
             if not self._uma_prepared:
                 self.prepare_uma()
-            slot_map: dict[str, Any] = self._uma_slots
+            cached_args = self._prepared_uma_args
             if inputs:
                 for name, src in inputs.items():
                     if name not in self._uma_slots:
@@ -827,7 +866,7 @@ class HandoffPipeline:
         else:
             if not self._staging_prepared:
                 self.prepare_staging()
-            slot_map = self._cpu_slots
+            cached_args = self._prepared_staging_args
             if inputs:
                 for name, src in inputs.items():
                     if name not in self._cpu_slots:
@@ -841,28 +880,48 @@ class HandoffPipeline:
 
         try:
             for idx, op in enumerate(self._ops):
-                ov = dict(overrides.get(op.name, {}))
-                op_policy = ov.pop("policy", policy if policy is not None else op.policy)
-                op_scalars = ov.pop("scalars", None)
-                scalar_overrides = self._resolve_op_scalar_overrides(op, scalars, op_scalars)
-                defer_sync = ov.pop(
-                    "defer_vulkan_sync",
-                    self._should_defer_sync_for_op(idx, gpu_busy_now=gpu_busy_now, op_overrides=overrides),
-                )
-                call_args = self._op_call_args(op, slot_map, scalar_overrides=scalar_overrides)
-                rec = self.runtime.run_op(
-                    op.name,
-                    op.executor,
-                    *call_args,
-                    use_uma=self.use_uma,
-                    policy=op_policy,
-                    gpu_busy=gpu_busy,
-                    gpu_busy_flag=gpu_busy_flag,
-                    num_cpu_threads=num_cpu_threads,
-                    overlap_gpu=overlap_gpu,
-                    defer_vulkan_sync=defer_sync,
-                    **ov,
-                )
+                if not overrides and not scalars:
+                    defer_sync = self._should_defer_sync_for_op(idx, gpu_busy_now=gpu_busy_now, op_overrides=overrides)
+                    rec = self.runtime.run_op(
+                        op.name,
+                        op.executor,
+                        *cached_args[idx],
+                        use_uma=self.use_uma,
+                        policy=policy if policy is not None else op.policy,
+                        gpu_busy=gpu_busy,
+                        gpu_busy_flag=gpu_busy_flag,
+                        num_cpu_threads=num_cpu_threads,
+                        overlap_gpu=overlap_gpu,
+                        defer_vulkan_sync=defer_sync,
+                    )
+                else:
+                    ov = dict(overrides.get(op.name, {})) if overrides else {}
+                    op_policy = ov.pop("policy", policy if policy is not None else op.policy)
+                    op_scalars = ov.pop("scalars", None)
+                    defer_sync = ov.pop(
+                        "defer_vulkan_sync",
+                        self._should_defer_sync_for_op(idx, gpu_busy_now=gpu_busy_now, op_overrides=overrides),
+                    )
+                    call_args = cached_args[idx]
+                    if scalars or op_scalars:
+                        scalar_overrides = self._resolve_op_scalar_overrides(op, scalars, op_scalars)
+                        if scalar_overrides:
+                            call_args = list(call_args)
+                            for s_idx, s_val in scalar_overrides.items():
+                                call_args[s_idx] = s_val
+                    rec = self.runtime.run_op(
+                        op.name,
+                        op.executor,
+                        *call_args,
+                        use_uma=self.use_uma,
+                        policy=op_policy,
+                        gpu_busy=gpu_busy,
+                        gpu_busy_flag=gpu_busy_flag,
+                        num_cpu_threads=num_cpu_threads,
+                        overlap_gpu=overlap_gpu,
+                        defer_vulkan_sync=defer_sync,
+                        **ov,
+                    )
                 records.append(rec)
         finally:
             flush_ms = self.runtime.flush_vulkan()

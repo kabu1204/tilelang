@@ -10,6 +10,23 @@ from typing import Any
 from tilelang import tvm
 
 _TORCH_TO_STR = None
+_UMA_FNS_RESOLVED = False
+_QUERY_UMA_FN: Any = None
+_ALLOC_UMA_FN: Any = None
+_SYNC_UMA_FN: Any = None
+
+
+def _resolve_uma_fns() -> tuple[Any, Any, Any]:
+    global _UMA_FNS_RESOLVED
+    global _QUERY_UMA_FN
+    global _ALLOC_UMA_FN
+    global _SYNC_UMA_FN
+    if not _UMA_FNS_RESOLVED:
+        _QUERY_UMA_FN = tvm.ffi.get_global_func("tl.vulkan.query_uma_support", allow_missing=True)
+        _ALLOC_UMA_FN = tvm.ffi.get_global_func("tl.vulkan.alloc_uma_shared_tensors", allow_missing=True)
+        _SYNC_UMA_FN = tvm.ffi.get_global_func("tl.vulkan.sync_uma", allow_missing=True)
+        _UMA_FNS_RESOLVED = True
+    return _QUERY_UMA_FN, _ALLOC_UMA_FN, _SYNC_UMA_FN
 
 
 def _to_dtype_str(dtype: Any) -> str:
@@ -71,7 +88,7 @@ class UMABufferPair:
 
 def query_vulkan_uma_support(device_id: int = 0) -> dict[str, Any]:
     """Query whether Vulkan device ``device_id`` supports coherent zero-copy UMA buffers."""
-    fn = tvm.ffi.get_global_func("tl.vulkan.query_uma_support", allow_missing=True)
+    fn, _, _ = _resolve_uma_fns()
     if fn is None or not tvm.vulkan(device_id).exist:
         return {
             "available": False,
@@ -98,7 +115,7 @@ def alloc_uma_tensor_pair(
     """Allocate a zero-copy ``(torch.Tensor, Vulkan TVMTensor)`` pair sharing physical UMA memory."""
     import torch
 
-    fn = tvm.ffi.get_global_func("tl.vulkan.alloc_uma_shared_tensors", allow_missing=True)
+    _, fn, _ = _resolve_uma_fns()
     if fn is None:
         raise RuntimeError("TileLang was built without Vulkan UMA runtime support (tl.vulkan.alloc_uma_shared_tensors missing)")
 
@@ -130,7 +147,7 @@ def uma_from_cpu_tensor(tensor: Any, device_id: int = 0) -> UMABufferPair:
 
 def sync_vulkan_uma(device_id: int = 0) -> None:
     """Synchronize Vulkan queue and insert a compute/transfer -> host visibility barrier."""
-    fn = tvm.ffi.get_global_func("tl.vulkan.sync_uma", allow_missing=True)
+    _, _, fn = _resolve_uma_fns()
     if fn is None:
         tvm.vulkan(device_id).sync()
         return

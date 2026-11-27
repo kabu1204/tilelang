@@ -2392,5 +2392,172 @@ def test_handoff_runtime_batch_ema_and_sticky_slow_ops():
     assert rt_bp.state == "gpu_sticky"
 
 
+def test_monitor_handle_context_manager_and_exception_cleanup():
+    assert has_native_handoff_monitor() is True
+    warmup_native_handoff_monitor(1)
+    assert get_native_monitor_stats()["active_sessions"] == 0
+
+    flag = torch.zeros((1,), dtype=torch.int32, device="cpu")
+    policy = AdaptiveHandoffPolicy(mode="deadline", deadline_ms=50.0, use_native_monitor=True)
+
+    with HandoffMonitorHandle(
+        flag_tensor=flag,
+        progress_tensor=None,
+        gpu_busy_flag=None,
+        policy=policy,
+        cost_model=None,
+        total_steps=1,
+        progress_stride=1,
+    ) as handle:
+        assert get_native_monitor_stats()["active_sessions"] == 1
+        assert handle.telemetry is None
+
+    assert get_native_monitor_stats()["active_sessions"] == 0
+    assert handle.telemetry is not None
+    assert handle.telemetry.triggered is False
+
+    with (
+        pytest.raises(RuntimeError, match="boom"),
+        HandoffMonitorHandle(
+            flag_tensor=flag,
+            progress_tensor=None,
+            gpu_busy_flag=None,
+            policy=policy,
+            cost_model=None,
+            total_steps=1,
+            progress_stride=1,
+        ) as err_handle,
+    ):
+        assert get_native_monitor_stats()["active_sessions"] == 1
+        raise RuntimeError("boom")
+
+    assert get_native_monitor_stats()["active_sessions"] == 0
+    assert err_handle.telemetry is not None
+    assert err_handle.telemetry.triggered is False
+
+
+@tilelang.testing.requires_vulkan
+def test_shared_executor_uma_pipeline_fast_path_and_dynamic_scalars():
+    M, N = 64, 64
+    block_M, block_N = 32, 32
+
+    @T.prim_func
+    def scaled_add(
+        X: T.Tensor((M, N), "float16"),
+        W: T.Tensor((M, N), "float16"),
+        scale: T.float32,
+    ):
+        Y = T.empty((M, N), "float16")
+        with T.Kernel(T.ceildiv(N, block_N), T.ceildiv(M, block_M), threads=64) as (bx, by):
+            for i, j in T.Parallel(block_M, block_N):
+                Y[by * block_M + i, bx * block_N + j] = X[by * block_M + i, bx * block_N + j] + T.cast(
+                    T.cast(W[by * block_M + i, bx * block_N + j], "float32") * scale,
+                    "float16",
+                )
+        return Y
+
+    torch.manual_seed(0)
+    x0 = torch.randn((M, N), dtype=torch.float16) * 0.25
+    w0 = torch.randn((M, N), dtype=torch.float16) * 0.25
+    w1 = torch.randn((M, N), dtype=torch.float16) * 0.25
+    w2 = torch.randn((M, N), dtype=torch.float16) * 0.25
+
+    shared_ex = compile_preemptive_tile_handoff(scaled_add, num_cpu_threads=2)
+    rt = HandoffRuntime(
+        policy=AdaptiveHandoffPolicy(mode="slowdown", min_cpu_ms_for_handoff=0.0),
+        sticky_on_deadline=True,
+        min_sticky_ops=1,
+        sticky_cooldown_ms=5000.0,
+        max_sticky_cooldown_ms=5000.0,
+        batch_vulkan_ops=True,
+    )
+    pipe = HandoffPipeline(rt, use_uma=True)
+    pipe.add_op("s0", shared_ex, ["x0", "w0"], ["x1"], scalars={"scale": 1.0})
+    pipe.add_op("s1", shared_ex, ["x1", "w1"], ["x2"], scalars={"scale": 2.0})
+    pipe.add_op("s2", shared_ex, ["x2", "w2"], ["x3"], scalars={"scale": 0.5})
+
+    pipe.prepare_uma({"x0": x0, "w0": w0, "w1": w1, "w2": w2})
+    pipe.calibrate(warmup=1, runs=2)
+
+    res_cpu = pipe.run(outputs=["x3"])
+    assert res_cpu.num_cpu_only_ops == 3
+    ref_cpu = x0 + (w0.float() * 1.0).half() + (w1.float() * 2.0).half() + (w2.float() * 0.5).half()
+    torch.testing.assert_close(res_cpu.outputs["x3"], ref_cpu, rtol=1e-2, atol=1e-2)
+
+    res_vk = pipe.run(
+        outputs=["x3"],
+        op_overrides={
+            "s0": {"preempt_after_ms": 0.0, "scalars": {"scale": 1.5}},
+            "s2": {"scalars": {"scale": 0.25}},
+        },
+    )
+    assert res_vk.num_preempted_ops == 1
+    assert res_vk.num_gpu_sticky_ops == 2
+    assert res_vk.final_runtime_state == "gpu_sticky"
+    ref_vk = x0 + (w0.float() * 1.5).half() + (w1.float() * 2.0).half() + (w2.float() * 0.25).half()
+    torch.testing.assert_close(res_vk.outputs["x3"], ref_vk, rtol=1e-2, atol=1e-2)
+
+    rt.reset()
+    res_global = pipe.run(outputs=["x3"], scalars={"scale": 3.0})
+    assert res_global.num_cpu_only_ops == 3
+    ref_global = x0 + (w0.float() * 3.0).half() + (w1.float() * 3.0).half() + (w2.float() * 3.0).half()
+    torch.testing.assert_close(res_global.outputs["x3"], ref_global, rtol=1e-2, atol=1e-2)
+
+
+@tilelang.testing.requires_vulkan
+def test_executor_control_scratchpad_reentrancy_and_external_output():
+    M, N, K = 128, 128, 128
+    torch.manual_seed(0)
+    scale = 1.0 / math.sqrt(K)
+    A = (torch.randn((M, K), dtype=torch.float32) * scale).to(torch.float16)
+    B = (torch.randn((K, N), dtype=torch.float32) * scale).to(torch.float16)
+    ref = (A.float() @ B.float()).to(torch.float16)
+
+    gemm = _make_gemm_kernel(M, N, K, block_M=32, block_N=32, block_K=32, dtype="float16", accum_dtype="float32")
+    ex = compile_preemptive_tile_handoff(gemm, num_cpu_threads=2)
+    uma_args = ex.prepare_uma(A, B)
+
+    # Repeated CPU runs reuse the cached control scratchpad cleanly.
+    for _ in range(3):
+        uma_args[2].zero_()
+        res_cpu = ex.run(*uma_args, use_uma=True)
+        assert res_cpu.cpu_tiles == ex.grid_info.total_tiles
+        assert res_cpu.gpu_tiles == 0
+        torch.testing.assert_close(res_cpu.output.float(), ref.float(), rtol=1e-2, atol=2e-2)
+
+    # Explicit external preempt_flag triggers immediate handoff without corrupting cached scratchpad.
+    ext_flag = torch.tensor([1], dtype=torch.int32)
+    uma_args[2].zero_()
+    res_flag = ex.run(*uma_args, preempt_flag=ext_flag, use_uma=True)
+    assert res_flag.cpu_tiles == 0
+    assert res_flag.gpu_tiles == ex.grid_info.total_tiles
+    assert res_flag.trigger_reason == "external_flag"
+    torch.testing.assert_close(res_flag.output.float(), ref.float(), rtol=1e-2, atol=2e-2)
+
+    # Re-entrant scratchpad acquisition leaves cached ownership intact while serving nested calls.
+    held_ctrl, owns = ex._acquire_control_scratchpad()
+    assert owns is True
+    assert ex._scratch_in_use is True
+    try:
+        uma_args[2].zero_()
+        res_re = ex.run(*uma_args, use_uma=True)
+        assert ex._scratch_in_use is True
+        assert res_re.cpu_tiles == ex.grid_info.total_tiles
+        torch.testing.assert_close(res_re.output.float(), ref.float(), rtol=1e-2, atol=2e-2)
+    finally:
+        ex._release_control_scratchpad(owns)
+    assert ex._scratch_in_use is False
+    assert held_ctrl is ex._control_scratchpad
+
+    # Fallback path with external non-UMA CPU tensors copies output back accurately.
+    ext_out = torch.empty((M, N), dtype=torch.float16)
+    res_ext = ex.run(A, B, ext_out, tile_split=4, use_uma=True)
+    assert res_ext.output.data_ptr() == ext_out.data_ptr()
+    torch.testing.assert_close(ext_out.float(), ref.float(), rtol=1e-2, atol=2e-2)
+
+    res_in_only = ex.run(A, B, tile_split=4, use_uma=True)
+    torch.testing.assert_close(res_in_only.output.float(), ref.float(), rtol=1e-2, atol=2e-2)
+
+
 if __name__ == "__main__":
     tilelang.testing.main()

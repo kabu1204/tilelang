@@ -19,6 +19,7 @@
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -88,6 +89,18 @@ inline int32_t AtomicFreezeNextTile(int32_t *ptr, int32_t cpu_tile_end) {
       atom->fetch_or(kNextTileStopBit, std::memory_order_acq_rel);
   return std::min(prev & kNextTileMask, cpu_tile_end);
 #endif
+}
+
+const ffi::Function &GetCopyFromBytesFn() {
+  static const auto *fn = new ffi::Function(
+      ffi::Function::GetGlobalRequired("runtime.TVMTensorCopyFromBytes"));
+  return *fn;
+}
+
+const std::optional<ffi::Function> &GetSyncUmaFn() {
+  static const auto *fn = new std::optional<ffi::Function>(
+      ffi::Function::GetGlobal("tl.vulkan.sync_uma"));
+  return *fn;
 }
 
 struct MonitorConfig {
@@ -300,8 +313,7 @@ private:
 
       if (do_upload) {
         const auto t_up0 = Clock::now();
-        auto copy_fn =
-            ffi::Function::GetGlobalRequired("runtime.TVMTensorCopyFromBytes");
+        const auto &copy_fn = GetCopyFromBytesFn();
         const size_t n = cfg_.upload_vk_tensors.size();
         for (size_t i = 0; i < n; ++i) {
           const int64_t nbytes = cfg_.upload_nbytes[i];
@@ -347,8 +359,7 @@ private:
               &rv);
 
           if (cfg_.overlap_mode == "outer_uma") {
-            if (auto sync_uma =
-                    ffi::Function::GetGlobal("tl.vulkan.sync_uma")) {
+            if (const auto &sync_uma = GetSyncUmaFn()) {
               (*sync_uma)(cfg_.vulkan_device_id);
             } else {
               tvm::runtime::DeviceAPI::Get(vk_dev)->StreamSync(vk_dev, nullptr);
@@ -817,6 +828,8 @@ ffi::Map<ffi::String, ffi::Any> StopMonitor(int64_t session_id) {
       registry.idle_workers.push_back(std::move(worker));
     }
   }
+  // Drop any worker beyond kMaxIdleMonitorWorkers outside registry.mu so
+  // ~ResidentMonitorWorker() (worker_.join()) never stalls other callers.
   ffi::Map<ffi::String, ffi::Any> out;
   out.Set("triggered", t.triggered);
   out.Set("trigger_reason", ffi::String(t.trigger_reason));
