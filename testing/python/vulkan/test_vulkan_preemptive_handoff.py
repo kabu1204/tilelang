@@ -3862,5 +3862,343 @@ def test_gguf_loader_q6_k_dequantization(tmp_path: Path):
         np.testing.assert_allclose(got_emb, ref_rows[[1, 0]].astype(np.float16), atol=2e-3, rtol=2e-3)
 
 
+def test_gguf_loader_q4_k_and_q5_k_dequantization(tmp_path: Path):
+    import struct
+
+    gguf_mod = _load_bench_handoff_module("gguf_loader.py", "tl_test_gguf_q4k_q5k_loader")
+    qwen2_mod = _load_bench_handoff_module("qwen2_runner.py", "tl_test_qwen2_q4k_runner")
+
+    assert gguf_mod._tensor_nbytes(gguf_mod.GGML_TYPE_Q4_K, (256, 3)) == 432
+    assert gguf_mod._tensor_nbytes(gguf_mod.GGML_TYPE_Q5_K, (256, 3)) == 528
+    with pytest.raises(ValueError, match="divisible by 256"):
+        gguf_mod._tensor_nbytes(gguf_mod.GGML_TYPE_Q4_K, (128, 2))
+    with pytest.raises(ValueError, match="divisible by 256"):
+        gguf_mod._tensor_nbytes(gguf_mod.GGML_TYPE_Q5_K, (128, 2))
+
+    def _get_scale_min_k4_scalar(j: int, q: np.ndarray) -> tuple[int, int]:
+        if j < 4:
+            return int(q[j] & 63), int(q[j + 4] & 63)
+        d = int((q[j + 4] & 0x0F) | ((q[j - 4] >> 6) << 4))
+        m = int((q[j + 4] >> 4) | ((q[j] >> 6) << 4))
+        return d, m
+
+    rng = np.random.RandomState(123)
+    n_rows, K = 3, 512  # 2 super-blocks per row
+    blocks_per_row = K // 256
+
+    q4k_bytes = bytearray()
+    q4k_ref = np.zeros((n_rows, K), dtype=np.float32)
+    q5k_bytes = bytearray()
+    q5k_ref = np.zeros((n_rows, K), dtype=np.float32)
+
+    for r in range(n_rows):
+        for b in range(blocks_per_row):
+            # --- Q4_K block ---
+            d_f16 = np.float16(0.015625 * (r + b + 1))
+            dmin_f16 = np.float16(0.0078125 * (r + 2 * b + 1))
+            scales = rng.randint(0, 256, size=12, dtype=np.uint8)
+            qs = rng.randint(0, 256, size=128, dtype=np.uint8)
+            q4k_bytes += d_f16.tobytes() + dmin_f16.tobytes() + scales.tobytes() + qs.tobytes()
+
+            d_val = float(np.float32(d_f16))
+            dmin_val = float(np.float32(dmin_f16))
+            base = b * 256
+            for chunk in range(4):
+                sc0, m0 = _get_scale_min_k4_scalar(chunk * 2, scales)
+                sc1, m1 = _get_scale_min_k4_scalar(chunk * 2 + 1, scales)
+                d1, min1 = d_val * sc0, dmin_val * m0
+                d2, min2 = d_val * sc1, dmin_val * m1
+                q_chunk = qs[chunk * 32 : (chunk + 1) * 32]
+                for l_idx in range(32):
+                    q4k_ref[r, base + chunk * 64 + l_idx] = d1 * float(q_chunk[l_idx] & 0x0F) - min1
+                    q4k_ref[r, base + chunk * 64 + 32 + l_idx] = d2 * float(q_chunk[l_idx] >> 4) - min2
+
+            # --- Q5_K block ---
+            d5_f16 = np.float16(0.0125 * (r + b + 1))
+            dmin5_f16 = np.float16(0.00625 * (r + 2 * b + 1))
+            scales5 = rng.randint(0, 256, size=12, dtype=np.uint8)
+            qh5 = rng.randint(0, 256, size=32, dtype=np.uint8)
+            qs5 = rng.randint(0, 256, size=128, dtype=np.uint8)
+            q5k_bytes += d5_f16.tobytes() + dmin5_f16.tobytes() + scales5.tobytes() + qh5.tobytes() + qs5.tobytes()
+
+            d5_val = float(np.float32(d5_f16))
+            dmin5_val = float(np.float32(dmin5_f16))
+            u1, u2 = 1, 2
+            for chunk in range(4):
+                sc0, m0 = _get_scale_min_k4_scalar(chunk * 2, scales5)
+                sc1, m1 = _get_scale_min_k4_scalar(chunk * 2 + 1, scales5)
+                d1, min1 = d5_val * sc0, dmin5_val * m0
+                d2, min2 = d5_val * sc1, dmin5_val * m1
+                q_chunk = qs5[chunk * 32 : (chunk + 1) * 32]
+                for l_idx in range(32):
+                    ql0 = int(q_chunk[l_idx] & 0x0F) + (16 if (int(qh5[l_idx]) & u1) else 0)
+                    ql1 = int(q_chunk[l_idx] >> 4) + (16 if (int(qh5[l_idx]) & u2) else 0)
+                    q5k_ref[r, base + chunk * 64 + l_idx] = d1 * float(ql0) - min1
+                    q5k_ref[r, base + chunk * 64 + 32 + l_idx] = d2 * float(ql1) - min2
+                u1 <<= 2
+                u2 <<= 2
+
+    gguf_path = tmp_path / "test_q4k_q5k.gguf"
+    align = 32
+    off_q4k = 0
+    off_q5k = gguf_mod._align_up(len(q4k_bytes), align)
+    header = bytearray()
+    header += struct.pack("<IIQQ", gguf_mod.GGUF_MAGIC, 3, 2, 1)
+    header += gguf_mod._pack_gguf_str("general.alignment")
+    header += struct.pack("<II", gguf_mod._GGUF_TYPE_INT32, align)
+    header += gguf_mod._pack_gguf_str("w_q4k.weight")
+    header += struct.pack("<IQQIQ", 2, K, n_rows, gguf_mod.GGML_TYPE_Q4_K, off_q4k)
+    header += gguf_mod._pack_gguf_str("w_q5k.weight")
+    header += struct.pack("<IQQIQ", 2, K, n_rows, gguf_mod.GGML_TYPE_Q5_K, off_q5k)
+    pad = gguf_mod._align_up(len(header), align) - len(header)
+    with open(gguf_path, "wb") as f:
+        f.write(header)
+        if pad:
+            f.write(b"\x00" * pad)
+        f.write(q4k_bytes)
+        if off_q5k > len(q4k_bytes):
+            f.write(b"\x00" * (off_q5k - len(q4k_bytes)))
+        f.write(q5k_bytes)
+
+    with gguf_mod.GGUFFile(gguf_path) as gf:
+        np.testing.assert_allclose(gf.load_tensor_f32("w_q4k.weight").numpy(), q4k_ref, atol=1e-6, rtol=1e-6)
+        np.testing.assert_allclose(gf.load_tensor_f32("w_q5k.weight").numpy(), q5k_ref, atol=1e-6, rtol=1e-6)
+        np.testing.assert_allclose(
+            gf.lookup_embedding_f16([2, 0], "w_q4k.weight").numpy(),
+            q4k_ref[[2, 0]].astype(np.float16),
+            atol=2e-3,
+            rtol=2e-3,
+        )
+        np.testing.assert_allclose(
+            gf.lookup_embedding_f16([1, 2], "w_q5k.weight").numpy(),
+            q5k_ref[[1, 2]].astype(np.float16),
+            atol=2e-3,
+            rtol=2e-3,
+        )
+
+    # Synthetic Q4_K / Q5_K round-trip through write_synthetic_gguf + load_qwen2_weights_from_gguf.
+    H, I, Hq, Hkv, D, V = 256, 256, 4, 2, 64, 32
+    KVH = Hkv * D
+    torch.manual_seed(7)
+    w_q = (torch.randn((H, H), dtype=torch.float32) * 0.05).numpy()
+    w_k = (torch.randn((KVH, H), dtype=torch.float32) * 0.05).numpy()
+    w_v = (torch.randn((KVH, H), dtype=torch.float32) * 0.05).numpy()
+    w_o = (torch.randn((H, H), dtype=torch.float32) * 0.05).numpy()
+    w_g = (torch.randn((I, H), dtype=torch.float32) * 0.05).numpy()
+    w_u = (torch.randn((I, H), dtype=torch.float32) * 0.05).numpy()
+    w_d = (torch.randn((H, I), dtype=torch.float32) * 0.05).numpy()
+    w_emb = (torch.randn((V, H), dtype=torch.float32) * 0.05).numpy()
+
+    synth_path = tmp_path / "synth_q4km.gguf"
+    gguf_mod.write_synthetic_gguf(
+        synth_path,
+        metadata={
+            "general.architecture": "qwen2",
+            "qwen2.vocab_size": V,
+            "qwen2.embedding_length": H,
+            "qwen2.feed_forward_length": I,
+            "qwen2.block_count": 1,
+            "qwen2.attention.head_count": Hq,
+            "qwen2.attention.head_count_kv": Hkv,
+            "qwen2.attention.key_length": D,
+            "qwen2.attention.layer_norm_rms_epsilon": 1e-6,
+            "qwen2.rope.freq_base": 1000000.0,
+        },
+        tensors={
+            "token_embd.weight": {"data": w_emb, "ggml_type": "Q4_K"},
+            "output_norm.weight": np.ones((H,), dtype=np.float16),
+            "blk.0.attn_norm.weight": np.ones((H,), dtype=np.float16),
+            "blk.0.ffn_norm.weight": np.ones((H,), dtype=np.float16),
+            "blk.0.attn_q.weight": {"data": w_q, "ggml_type": "Q4_K"},
+            "blk.0.attn_k.weight": {"data": w_k, "ggml_type": "Q4_K"},
+            "blk.0.attn_v.weight": {"data": w_v, "ggml_type": "Q5_K"},
+            "blk.0.attn_output.weight": {"data": w_o, "ggml_type": "Q4_K"},
+            "blk.0.ffn_gate.weight": {"data": w_g, "ggml_type": "Q4_K"},
+            "blk.0.ffn_up.weight": {"data": w_u, "ggml_type": "Q4_K"},
+            "blk.0.ffn_down.weight": {"data": w_d, "ggml_type": "Q5_K"},
+        },
+    )
+    with gguf_mod.GGUFFile(synth_path) as gf:
+        # Check reconstruction accuracy of Q4_K / Q5_K encoders & decoders.
+        q_deq = gf.load_tensor_f32("blk.0.attn_q.weight").numpy()
+        v_deq = gf.load_tensor_f32("blk.0.attn_v.weight").numpy()
+        cos_q = float(np.dot(q_deq.ravel(), w_q.ravel()) / (np.linalg.norm(q_deq) * np.linalg.norm(w_q)))
+        cos_v = float(np.dot(v_deq.ravel(), w_v.ravel()) / (np.linalg.norm(v_deq) * np.linalg.norm(w_v)))
+        assert cos_q > 0.995
+        assert cos_v > 0.998
+
+        weights, resolved_lm, cfg = qwen2_mod.load_qwen2_weights_from_gguf(gf, lm_head_quant="auto")
+        assert resolved_lm == "w4a16"
+        assert cfg["hidden_size"] == H
+        assert weights["l0_qkv_qw"].shape == (H // 8, H + 2 * KVH)
+        assert weights["l0_down_qw"].shape == (I // 8, H)
+        assert weights["lm_qw"].shape == (H // 8, V)
+
+
+@tilelang.testing.requires_vulkan
+@pytest.mark.parametrize("use_native", [False, True])
+def test_handoff_runtime_multiprofile_isolation_and_parity(use_native: bool):
+    M, N, K = 256, 256, 2048
+    torch.manual_seed(0)
+    scale = 1.0 / math.sqrt(K)
+    A = (torch.randn((M, K), dtype=torch.float32) * scale).to(torch.float16)
+    B = (torch.randn((K, N), dtype=torch.float32) * scale).to(torch.float16)
+
+    gemm = _make_gemm_kernel(M, N, K, block_M=64, block_N=64, block_K=32, dtype="float16", accum_dtype="float32")
+    ex_dec = compile_preemptive_tile_handoff(gemm, num_cpu_threads=4)
+    ex_pre = compile_preemptive_tile_handoff(gemm, num_cpu_threads=4)
+    eff_threads = ex_dec._resolve_active_threads(None)
+
+    # Low GPU-advantage (decode-like: batch CPU 0.90ms vs VK 0.65ms -> 1.38x < 6.0) vs
+    # high GPU-advantage (prefill-like: batch CPU 180ms vs VK 0.65ms -> 277x >= 6.0).
+    # Both use vk_full_ms=0.10ms so 6 real GEMMs (~1.3-5ms) exceed 2.0x slowdown:
+    # decode triggers cost_aware fallback (>0.90ms) while prefill stays healthy (<<180ms).
+    ex_dec._cost_models[("uma", eff_threads)] = HandoffCostModel(
+        total_steps=ex_dec.total_steps,
+        cpu_base_ms=0.15,
+        vk_fixed_ms=0.05,
+        vk_full_ms=0.10,
+        mode="uma",
+    )
+    ex_pre._cost_models[("uma", eff_threads)] = HandoffCostModel(
+        total_steps=ex_pre.total_steps,
+        cpu_base_ms=30.0,
+        vk_fixed_ms=0.05,
+        vk_full_ms=0.10,
+        mode="uma",
+    )
+
+    # 1. Explicit named profiles on ONE shared HandoffRuntime: decode degrades while prefill stays healthy.
+    rt = HandoffRuntime(
+        policy=AdaptiveHandoffPolicy(mode="slowdown", min_cpu_ms_for_handoff=0.0, slowdown_threshold=1.5),
+        gpu_fallback_mode="cost_aware",
+        gpu_degraded_threshold=2.0,
+        gpu_recovery_threshold=1.4,
+        gpu_cooldown_ms=2000.0,
+        max_gpu_cooldown_ms=4000.0,
+        gpu_ema_alpha=1.0,
+        min_gpu_ema_vk_ms=0.5,
+        min_sticky_ops=100,
+        sticky_cooldown_ms=5000.0,
+        max_sticky_cooldown_ms=5000.0,
+        batch_vulkan_ops=True,
+    )
+    pipe_dec = HandoffPipeline(rt, use_uma=True, use_native_runner=use_native, profile="decode")
+    pipe_pre = HandoffPipeline(rt, use_uma=True, use_native_runner=use_native, profile="prefill")
+    for i in range(6):
+        pipe_dec.add_op(f"d{i}", ex_dec, ["x", "w"], [f"dh{i}"])
+        pipe_pre.add_op(f"p{i}", ex_pre, ["x", "w"], [f"ph{i}"])
+    pipe_dec.prepare_uma({"x": A, "w": B})
+    pipe_pre.prepare_uma({"x": A, "w": B})
+    pipe_dec.reset_batch_scales()
+    pipe_pre.reset_batch_scales()
+
+    # Warm up Vulkan once.
+    ex_dec.run(*pipe_dec._prepared_uma_args[0], use_uma=True, start_device="vulkan")
+
+    rt._enter_gpu_sticky(increment_backoff=False, profile="decode")
+    rt._enter_gpu_sticky(increment_backoff=False, profile="prefill")
+
+    r_dec1 = pipe_dec.run(outputs=["dh5"], return_op_records=True)
+    assert r_dec1.profile == "decode"
+    assert r_dec1.final_gpu_state == "degraded"
+    assert r_dec1.final_runtime_state == "cpu"
+    assert r_dec1.num_gpu_degradations == 1
+
+    # Prefill on the SAME HandoffRuntime must NOT be poisoned by decode's degradation!
+    r_pre1 = pipe_pre.run(outputs=["ph5"], return_op_records=True)
+    assert r_pre1.profile == "prefill"
+    assert r_pre1.final_gpu_state == "healthy"
+    assert r_pre1.final_runtime_state == "gpu_sticky"
+    assert r_pre1.num_gpu_sticky_ops == 6
+    assert r_pre1.num_gpu_degradations == 0
+
+    # Decode stays quarantined on CPU while prefill keeps running on Vulkan.
+    r_dec2 = pipe_dec.run(outputs=["dh5"], return_op_records=True)
+    assert r_dec2.final_gpu_state == "degraded"
+    assert r_dec2.num_cpu_only_ops == 6
+    assert r_dec2.num_gpu_sticky_ops == 0
+    assert all(rec.profile == "decode" for rec in r_dec2.op_records)
+    assert all(rec.result.trigger_reason == "bypass_gpu_degraded" for rec in r_dec2.op_records)
+
+    snaps = rt.snapshots()
+    assert snaps["decode"].gpu_state == "degraded"
+    assert snaps["prefill"].gpu_state == "healthy"
+    assert snaps["prefill"].state == "gpu_sticky"
+
+    # Selective reset only clears "decode", preserving "prefill".
+    rt.reset(profile="decode")
+    assert rt.snapshot("decode").gpu_state == "healthy"
+    assert rt.snapshot("decode").state == "cpu"
+    assert rt.snapshot("prefill").state == "gpu_sticky"
+
+    # 2. Automatic compute-intensity bucketing (auto_profile=True) without manual profile names.
+    rt_auto = HandoffRuntime(
+        policy=AdaptiveHandoffPolicy(mode="slowdown", min_cpu_ms_for_handoff=0.0, slowdown_threshold=1.5),
+        gpu_fallback_mode="cost_aware",
+        gpu_degraded_threshold=2.0,
+        gpu_ema_alpha=1.0,
+        min_gpu_ema_vk_ms=0.5,
+        min_sticky_ops=100,
+        sticky_cooldown_ms=5000.0,
+        max_sticky_cooldown_ms=5000.0,
+        batch_vulkan_ops=True,
+        auto_profile=True,
+        auto_profile_speedup_threshold=6.0,
+    )
+    pipe_dec.profile = None
+    pipe_pre.profile = None
+    pipe_dec.runtime = rt_auto
+    pipe_pre.runtime = rt_auto
+    assert pipe_dec.resolve_profile() == "auto_low"
+    assert pipe_pre.resolve_profile() == "auto_high"
+
+    rt_auto._enter_gpu_sticky(increment_backoff=False, profile="auto_low")
+    rt_auto._enter_gpu_sticky(increment_backoff=False, profile="auto_high")
+
+    ra_dec = pipe_dec.run(outputs=["dh5"], return_op_records=False)
+    ra_pre = pipe_pre.run(outputs=["ph5"], return_op_records=False)
+    assert ra_dec.profile == "auto_low" and ra_dec.final_gpu_state == "degraded"
+    assert ra_pre.profile == "auto_high" and ra_pre.final_gpu_state == "healthy"
+    assert ra_pre.num_gpu_sticky_ops == 6
+
+    # 3. Mixed-profile single pipeline: Vulkan sync must NOT defer across profile boundary.
+    rt_mix = HandoffRuntime(
+        policy=AdaptiveHandoffPolicy(mode="slowdown", min_cpu_ms_for_handoff=0.0, slowdown_threshold=1.5),
+        gpu_fallback_mode="cost_aware",
+        gpu_degraded_threshold=2.0,
+        gpu_ema_alpha=1.0,
+        min_gpu_ema_vk_ms=0.5,
+        min_sticky_ops=100,
+        sticky_cooldown_ms=5000.0,
+        max_sticky_cooldown_ms=5000.0,
+        batch_vulkan_ops=True,
+    )
+    pipe_mix = HandoffPipeline(rt_mix, use_uma=True, use_native_runner=use_native)
+    for i in range(6):
+        pipe_mix.add_op(f"md{i}", ex_dec, ["x", "w"], [f"mh{i}"], profile="decode")
+    for i in range(2):
+        pipe_mix.add_op(f"mp{i}", ex_pre, ["x", "w"], [f"mph{i}"], profile="prefill")
+    pipe_mix.prepare_uma({"x": A, "w": B})
+    pipe_mix.reset_batch_scales()
+    rt_mix._enter_gpu_sticky(increment_backoff=False, profile="decode")
+    rt_mix._enter_gpu_sticky(increment_backoff=False, profile="prefill")
+
+    rm = pipe_mix.run(outputs=["mh5", "mph1"], return_op_records=True)
+    # Op 5 (last decode op) must flush before op 6 (first prefill op).
+    assert rm.op_records[5].profile == "decode"
+    assert rm.op_records[5].deferred_vulkan_sync is False
+    assert rm.op_records[6].profile == "prefill"
+    assert rm.op_records[6].start_device == "vulkan"
+    assert rm.op_records[7].profile == "prefill"
+    assert rt_mix.snapshot("decode").gpu_state == "degraded"
+    assert rt_mix.snapshot("prefill").gpu_state == "healthy"
+    assert rt_mix.snapshot("prefill").state == "gpu_sticky"
+
+    pipe_dec.close()
+    pipe_pre.close()
+    pipe_mix.close()
+
+
 if __name__ == "__main__":
     tilelang.testing.main()

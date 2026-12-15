@@ -16,7 +16,7 @@ if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 
 from bench_step8_llm_decode_and_resident_monitor import make_merge_heads_f16  # noqa: E402
-from gguf_loader import GGML_TYPE_Q4_0, GGUFFile  # noqa: E402
+from gguf_loader import GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGUFFile  # noqa: E402
 from tilelang.handoff import (  # noqa: E402
     HandoffPipeline,
     HandoffRuntime,
@@ -229,7 +229,7 @@ def load_qwen2_weights_from_gguf(
     weights["final_norm_w"] = gguf.load_tensor_f16("output_norm.weight")
     lm_name = "output.weight" if "output.weight" in gguf.tensors else "token_embd.weight"
     if lm_head_quant == "auto":
-        resolved_lm: Literal["w8a16", "w4a16"] = "w4a16" if gguf.tensors[lm_name].ggml_type == GGML_TYPE_Q4_0 else "w8a16"
+        resolved_lm: Literal["w8a16", "w4a16"] = "w4a16" if gguf.tensors[lm_name].ggml_type in (GGML_TYPE_Q4_0, GGML_TYPE_Q4_K) else "w8a16"
     elif lm_head_quant in ("w8a16", "w4a16"):
         resolved_lm = lm_head_quant
     else:
@@ -376,6 +376,7 @@ class UnifiedHandoffQwen2Runner:
         is_decode: bool,
         include_lm_head: bool | None = None,
         use_native_runner: bool | str = "auto",
+        profile: str | None = None,
     ) -> HandoffPipeline:
         """Build a unified Prefill or Decode :class:`HandoffPipeline` (including optional in-pipeline ``lm_head``)."""
         M = int(seq_len)
@@ -532,7 +533,7 @@ class UnifiedHandoffQwen2Runner:
                 progress_stride=4,
             )
 
-        pipe = HandoffPipeline(runtime=runtime, use_uma=True, use_native_runner=use_native_runner)
+        pipe = HandoffPipeline(runtime=runtime, use_uma=True, use_native_runner=use_native_runner, profile=profile)
         slot_scalar = {"kv_slot": 0} if self.num_kv_slots > 1 else {}
         for layer in range(self.num_layers):
             p = f"l{layer}"
@@ -610,10 +611,11 @@ class UnifiedHandoffQwen2Runner:
         runtime: HandoffRuntime,
         *,
         use_native_runner: bool | str = "auto",
+        profile: str | None = None,
     ) -> HandoffPipeline:
         """Build a 1-op ``lm_head`` pipeline reusing the shared UMA ``lm_qw`` / ``lm_sc`` slots."""
         ex_lm = self._get_or_build_lm_executor()
-        pipe = HandoffPipeline(runtime=runtime, use_uma=True, use_native_runner=use_native_runner)
+        pipe = HandoffPipeline(runtime=runtime, use_uma=True, use_native_runner=use_native_runner, profile=profile)
         pipe.add_op("lm_head", ex_lm, ["x_in", "lm_qw", "lm_sc"], ["logits"])
         return pipe
 

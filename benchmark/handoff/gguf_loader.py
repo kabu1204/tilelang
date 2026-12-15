@@ -1,4 +1,4 @@
-"""Zero-dependency GGUF (v2/v3) parser, Q4_0/Q8_0 W4A16 repacker, and byte-level BPE tokenizer."""
+"""Zero-dependency GGUF (v2/v3) parser, Q4_0/Q8_0/K-quant loader, W4A16 repacker, and byte-level BPE tokenizer."""
 
 from __future__ import annotations
 
@@ -19,6 +19,8 @@ GGML_TYPE_F32 = 0
 GGML_TYPE_F16 = 1
 GGML_TYPE_Q4_0 = 2
 GGML_TYPE_Q8_0 = 8
+GGML_TYPE_Q4_K = 12
+GGML_TYPE_Q5_K = 13
 GGML_TYPE_Q6_K = 14
 
 _GGML_TYPE_NAME_TO_ID = {
@@ -26,6 +28,8 @@ _GGML_TYPE_NAME_TO_ID = {
     "F16": GGML_TYPE_F16,
     "Q4_0": GGML_TYPE_Q4_0,
     "Q8_0": GGML_TYPE_Q8_0,
+    "Q4_K": GGML_TYPE_Q4_K,
+    "Q5_K": GGML_TYPE_Q5_K,
     "Q6_K": GGML_TYPE_Q6_K,
 }
 
@@ -35,14 +39,29 @@ QWEN25_GGUF_PRESETS: dict[str, dict[str, Any]] = {
         "filename": "qwen2.5-0.5b-instruct-q4_0.gguf",
         "min_bytes": 300_000_000,
     },
+    "0.5b-q4_k_m": {
+        "repo": "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
+        "filename": "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+        "min_bytes": 300_000_000,
+    },
     "1.5b": {
         "repo": "Qwen/Qwen2.5-1.5B-Instruct-GGUF",
         "filename": "qwen2.5-1.5b-instruct-q4_0.gguf",
         "min_bytes": 900_000_000,
     },
+    "1.5b-q4_k_m": {
+        "repo": "Qwen/Qwen2.5-1.5B-Instruct-GGUF",
+        "filename": "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+        "min_bytes": 900_000_000,
+    },
     "3b": {
         "repo": "Qwen/Qwen2.5-3B-Instruct-GGUF",
         "filename": "qwen2.5-3b-instruct-q4_0.gguf",
+        "min_bytes": 1_800_000_000,
+    },
+    "3b-q4_k_m": {
+        "repo": "Qwen/Qwen2.5-3B-Instruct-GGUF",
+        "filename": "qwen2.5-3b-instruct-q4_k_m.gguf",
         "min_bytes": 1_800_000_000,
     },
 }
@@ -96,11 +115,67 @@ def _tensor_nbytes(ggml_type: int, dims: Sequence[int]) -> int:
         if int(dims[0]) % 32 != 0:
             raise ValueError(f"Q8_0 innermost dimension must be divisible by 32, got {dims}")
         return (nelem // 32) * 34
+    if ggml_type == GGML_TYPE_Q4_K:
+        if int(dims[0]) % 256 != 0:
+            raise ValueError(f"Q4_K innermost dimension must be divisible by 256, got {dims}")
+        return (nelem // 256) * 144
+    if ggml_type == GGML_TYPE_Q5_K:
+        if int(dims[0]) % 256 != 0:
+            raise ValueError(f"Q5_K innermost dimension must be divisible by 256, got {dims}")
+        return (nelem // 256) * 176
     if ggml_type == GGML_TYPE_Q6_K:
         if int(dims[0]) % 256 != 0:
             raise ValueError(f"Q6_K innermost dimension must be divisible by 256, got {dims}")
         return (nelem // 256) * 210
     raise NotImplementedError(f"Unsupported ggml_type={ggml_type}")
+
+
+def _unpack_k4_scales_mins(scales_bytes: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Unpack 12-byte GGML ``get_scale_min_k4`` arrays into ``(scales, mins)`` of shape ``(n_blocks, 8)`` float32."""
+    n_blocks = scales_bytes.shape[0]
+    sc = np.empty((n_blocks, 8), dtype=np.float32)
+    mins = np.empty((n_blocks, 8), dtype=np.float32)
+    sc[:, 0:4] = (scales_bytes[:, 0:4] & np.uint8(0x3F)).astype(np.float32)
+    mins[:, 0:4] = (scales_bytes[:, 4:8] & np.uint8(0x3F)).astype(np.float32)
+    sc[:, 4:8] = ((scales_bytes[:, 8:12] & np.uint8(0x0F)) | ((scales_bytes[:, 0:4] >> np.uint8(6)) << np.uint8(4))).astype(np.float32)
+    mins[:, 4:8] = ((scales_bytes[:, 8:12] >> np.uint8(4)) | ((scales_bytes[:, 4:8] >> np.uint8(6)) << np.uint8(4))).astype(np.float32)
+    return sc, mins
+
+
+def _pack_k4_scales_mins(sc_u8: np.ndarray, mins_u8: np.ndarray) -> np.ndarray:
+    """Pack 6-bit ``(sc_u8, mins_u8)`` of shape ``(n_blocks, 8)`` into 12-byte GGML ``scales`` arrays."""
+    n_blocks = sc_u8.shape[0]
+    out = np.empty((n_blocks, 12), dtype=np.uint8)
+    out[:, 0:4] = (sc_u8[:, 0:4] & np.uint8(0x3F)) | ((sc_u8[:, 4:8] >> np.uint8(4)) << np.uint8(6))
+    out[:, 4:8] = (mins_u8[:, 0:4] & np.uint8(0x3F)) | ((mins_u8[:, 4:8] >> np.uint8(4)) << np.uint8(6))
+    out[:, 8:12] = (sc_u8[:, 4:8] & np.uint8(0x0F)) | ((mins_u8[:, 4:8] & np.uint8(0x0F)) << np.uint8(4))
+    return out
+
+
+def _dequant_q4_k_blocks(raw: memoryview, n_blocks: int) -> np.ndarray:
+    """Dequantize ``n_blocks`` GGML ``Q4_K`` super-blocks (256 elems / 144 bytes each) into ``(n_blocks, 256)`` float32."""
+    blocks = np.frombuffer(raw, dtype=np.uint8).reshape(n_blocks, 144)
+    d = blocks[:, 0:2].view(np.float16).astype(np.float32).reshape(n_blocks, 1, 1)
+    dmin = blocks[:, 2:4].view(np.float16).astype(np.float32).reshape(n_blocks, 1, 1)
+    sc, mins = _unpack_k4_scales_mins(blocks[:, 4:16])
+    qs = blocks[:, 16:144].reshape(n_blocks, 4, 32)
+    q = np.stack([(qs & np.uint8(0x0F)), (qs >> np.uint8(4))], axis=2).reshape(n_blocks, 8, 32).astype(np.float32)
+    return (d * sc[:, :, None] * q - dmin * mins[:, :, None]).reshape(n_blocks, 256)
+
+
+def _dequant_q5_k_blocks(raw: memoryview, n_blocks: int) -> np.ndarray:
+    """Dequantize ``n_blocks`` GGML ``Q5_K`` super-blocks (256 elems / 176 bytes each) into ``(n_blocks, 256)`` float32."""
+    blocks = np.frombuffer(raw, dtype=np.uint8).reshape(n_blocks, 176)
+    d = blocks[:, 0:2].view(np.float16).astype(np.float32).reshape(n_blocks, 1, 1)
+    dmin = blocks[:, 2:4].view(np.float16).astype(np.float32).reshape(n_blocks, 1, 1)
+    sc, mins = _unpack_k4_scales_mins(blocks[:, 4:16])
+    qh = blocks[:, 16:48]  # (n_blocks, 32)
+    qs = blocks[:, 48:176].reshape(n_blocks, 4, 32)
+    lo = np.stack([(qs & np.uint8(0x0F)), (qs >> np.uint8(4))], axis=2).reshape(n_blocks, 8, 32)
+    shifts = np.arange(8, dtype=np.uint8)[None, :, None]
+    hi = ((qh[:, None, :] >> shifts) & np.uint8(1)) << np.uint8(4)
+    q = (lo | hi).astype(np.float32)
+    return (d * sc[:, :, None] * q - dmin * mins[:, :, None]).reshape(n_blocks, 256)
 
 
 def _dequant_q6_k_blocks(raw: memoryview, n_blocks: int) -> np.ndarray:
@@ -291,6 +366,14 @@ class GGUFFile:
             unpacked = np.concatenate([low, high], axis=1).astype(np.float32)
             arr = (unpacked * scales).reshape(shape)
             return torch.from_numpy(np.ascontiguousarray(arr))
+        if info.ggml_type == GGML_TYPE_Q4_K:
+            n_blocks = info.nbytes // 144
+            arr = _dequant_q4_k_blocks(raw, n_blocks).reshape(shape)
+            return torch.from_numpy(np.ascontiguousarray(arr))
+        if info.ggml_type == GGML_TYPE_Q5_K:
+            n_blocks = info.nbytes // 176
+            arr = _dequant_q5_k_blocks(raw, n_blocks).reshape(shape)
+            return torch.from_numpy(np.ascontiguousarray(arr))
         if info.ggml_type == GGML_TYPE_Q6_K:
             n_blocks = info.nbytes // 210
             arr = _dequant_q6_k_blocks(raw, n_blocks).reshape(shape)
@@ -404,6 +487,16 @@ class GGUFFile:
                 high = (qs >> np.uint8(4)).astype(np.int32) - 8
                 unpacked = np.concatenate([low, high], axis=1).astype(np.float32)
                 out[i] = (unpacked * scales).reshape(H).astype(np.float16)
+        elif info.ggml_type == GGML_TYPE_Q4_K:
+            n_blocks = H // 256
+            for i, tid in enumerate(ids):
+                sl = raw_mv[tid * row_bytes : (tid + 1) * row_bytes]
+                out[i] = _dequant_q4_k_blocks(sl, n_blocks).reshape(H).astype(np.float16)
+        elif info.ggml_type == GGML_TYPE_Q5_K:
+            n_blocks = H // 256
+            for i, tid in enumerate(ids):
+                sl = raw_mv[tid * row_bytes : (tid + 1) * row_bytes]
+                out[i] = _dequant_q5_k_blocks(sl, n_blocks).reshape(H).astype(np.float16)
         elif info.ggml_type == GGML_TYPE_Q6_K:
             n_blocks = H // 256
             for i, tid in enumerate(ids):
@@ -609,6 +702,83 @@ def encode_q4_0_blocks(arr: np.ndarray) -> bytes:
     return out.tobytes()
 
 
+def encode_q4_k_blocks(arr: np.ndarray) -> bytes:
+    """Encode a 2D float32 array ``(N, K)`` (``K % 256 == 0``) into raw GGML ``Q4_K`` super-blocks."""
+    f32 = np.ascontiguousarray(arr, dtype=np.float32)
+    if f32.ndim != 2 or f32.shape[1] % 256 != 0:
+        raise ValueError(f"Q4_K encoding requires 2D (N, K) with K % 256 == 0, got {f32.shape}")
+    N, K = f32.shape
+    n_blocks = N * (K // 256)
+    sub = f32.reshape(n_blocks, 8, 32)
+    sub_min = np.minimum(sub.min(axis=2), 0.0)
+    sub_max = sub.max(axis=2)
+    sub_scale = np.maximum(sub_max - sub_min, 0.0) / 15.0
+    sub_m = -sub_min
+
+    d_f16 = (sub_scale.max(axis=1) / 63.0).astype(np.float16)
+    dmin_f16 = (sub_m.max(axis=1) / 63.0).astype(np.float16)
+    d_f32 = d_f16.astype(np.float32)[:, None]
+    dmin_f32 = dmin_f16.astype(np.float32)[:, None]
+
+    sc_u8 = np.where(d_f32 > 0.0, np.clip(np.round(sub_scale / np.where(d_f32 > 0.0, d_f32, 1.0)), 0, 63), 0).astype(np.uint8)
+    m_u8 = np.where(dmin_f32 > 0.0, np.clip(np.round(sub_m / np.where(dmin_f32 > 0.0, dmin_f32, 1.0)), 0, 63), 0).astype(np.uint8)
+
+    eff_d = (d_f32 * sc_u8.astype(np.float32))[:, :, None]
+    eff_m = (dmin_f32 * m_u8.astype(np.float32))[:, :, None]
+    safe_d = np.where(eff_d > 0.0, eff_d, 1.0)
+    q = np.where(eff_d > 0.0, np.clip(np.round((sub + eff_m) / safe_d), 0, 15), 0).astype(np.uint8)
+    q_pairs = q.reshape(n_blocks, 4, 2, 32)
+    qs = (q_pairs[:, :, 0, :] | (q_pairs[:, :, 1, :] << np.uint8(4))).reshape(n_blocks, 128)
+
+    out = np.empty((n_blocks, 144), dtype=np.uint8)
+    out[:, 0:2] = d_f16.reshape(n_blocks, 1).view(np.uint8)
+    out[:, 2:4] = dmin_f16.reshape(n_blocks, 1).view(np.uint8)
+    out[:, 4:16] = _pack_k4_scales_mins(sc_u8, m_u8)
+    out[:, 16:144] = qs
+    return out.tobytes()
+
+
+def encode_q5_k_blocks(arr: np.ndarray) -> bytes:
+    """Encode a 2D float32 array ``(N, K)`` (``K % 256 == 0``) into raw GGML ``Q5_K`` super-blocks."""
+    f32 = np.ascontiguousarray(arr, dtype=np.float32)
+    if f32.ndim != 2 or f32.shape[1] % 256 != 0:
+        raise ValueError(f"Q5_K encoding requires 2D (N, K) with K % 256 == 0, got {f32.shape}")
+    N, K = f32.shape
+    n_blocks = N * (K // 256)
+    sub = f32.reshape(n_blocks, 8, 32)
+    sub_min = np.minimum(sub.min(axis=2), 0.0)
+    sub_max = sub.max(axis=2)
+    sub_scale = np.maximum(sub_max - sub_min, 0.0) / 31.0
+    sub_m = -sub_min
+
+    d_f16 = (sub_scale.max(axis=1) / 63.0).astype(np.float16)
+    dmin_f16 = (sub_m.max(axis=1) / 63.0).astype(np.float16)
+    d_f32 = d_f16.astype(np.float32)[:, None]
+    dmin_f32 = dmin_f16.astype(np.float32)[:, None]
+
+    sc_u8 = np.where(d_f32 > 0.0, np.clip(np.round(sub_scale / np.where(d_f32 > 0.0, d_f32, 1.0)), 0, 63), 0).astype(np.uint8)
+    m_u8 = np.where(dmin_f32 > 0.0, np.clip(np.round(sub_m / np.where(dmin_f32 > 0.0, dmin_f32, 1.0)), 0, 63), 0).astype(np.uint8)
+
+    eff_d = (d_f32 * sc_u8.astype(np.float32))[:, :, None]
+    eff_m = (dmin_f32 * m_u8.astype(np.float32))[:, :, None]
+    safe_d = np.where(eff_d > 0.0, eff_d, 1.0)
+    q = np.where(eff_d > 0.0, np.clip(np.round((sub + eff_m) / safe_d), 0, 31), 0).astype(np.uint8)
+    lo = (q & np.uint8(0x0F)).reshape(n_blocks, 4, 2, 32)
+    qs = (lo[:, :, 0, :] | (lo[:, :, 1, :] << np.uint8(4))).reshape(n_blocks, 128)
+    hi_bits = (q >> np.uint8(4)) & np.uint8(1)
+    qh = np.zeros((n_blocks, 32), dtype=np.uint8)
+    for s in range(8):
+        qh |= hi_bits[:, s, :] << np.uint8(s)
+
+    out = np.empty((n_blocks, 176), dtype=np.uint8)
+    out[:, 0:2] = d_f16.reshape(n_blocks, 1).view(np.uint8)
+    out[:, 2:4] = dmin_f16.reshape(n_blocks, 1).view(np.uint8)
+    out[:, 4:16] = _pack_k4_scales_mins(sc_u8, m_u8)
+    out[:, 16:48] = qh
+    out[:, 48:176] = qs
+    return out.tobytes()
+
+
 def encode_q8_0_blocks(arr: np.ndarray) -> bytes:
     """Encode a 2D float32 array ``(N, K)`` (``K % 32 == 0``) into raw GGML ``Q8_0`` bytes."""
     f32 = np.ascontiguousarray(arr, dtype=np.float32)
@@ -702,6 +872,10 @@ def write_synthetic_gguf(
             raw = encode_q4_0_blocks(np.asarray(arr, dtype=np.float32))
         elif gtype == GGML_TYPE_Q8_0:
             raw = encode_q8_0_blocks(np.asarray(arr, dtype=np.float32))
+        elif gtype == GGML_TYPE_Q4_K:
+            raw = encode_q4_k_blocks(np.asarray(arr, dtype=np.float32))
+        elif gtype == GGML_TYPE_Q5_K:
+            raw = encode_q5_k_blocks(np.asarray(arr, dtype=np.float32))
         else:
             raise ValueError(f"Unsupported synthetic ggml_type={gtype}")
 

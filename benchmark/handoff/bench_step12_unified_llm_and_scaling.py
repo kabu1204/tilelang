@@ -59,6 +59,8 @@ def _make_qwen_runtime(
     min_sticky_ops: int = 24,
     sticky_cooldown_ms: float = 60.0,
     max_sticky_cooldown_ms: float = 250.0,
+    auto_profile: bool = False,
+    auto_profile_speedup_threshold: float = 5.0,
 ) -> HandoffRuntime:
     policy = AdaptiveHandoffPolicy(
         mode="slowdown",
@@ -88,6 +90,8 @@ def _make_qwen_runtime(
         max_gpu_cooldown_ms=max_gpu_cooldown_ms,
         gpu_ema_alpha=gpu_ema_alpha,
         min_gpu_ema_vk_ms=min_gpu_ema_vk_ms,
+        auto_profile=auto_profile,
+        auto_profile_speedup_threshold=auto_profile_speedup_threshold,
     )
 
 
@@ -946,14 +950,15 @@ def scenario5_multireq_mixed_arrival() -> dict[str, Any]:
     rows_5a: list[dict[str, Any]] = []
     print(f"  {'Mode':>30} {'Pre P50':>8} {'Dec P50':>8} {'Dec P95':>8} {'All P50':>8} {'Total(s)':>9} {'MaxDiff':>9} {'MinCos':>9}")
 
-    for label, kind, split_rt in [
-        ("Pure CPU", "cpu", False),
-        ("Pure Vulkan", "vulkan", False),
-        ("Adaptive (Shared RT)", "adaptive", False),
-        ("Adaptive (Split Pre/Dec RT)", "adaptive", True),
+    for label, kind, rt_mode in [
+        ("Pure CPU", "cpu", "shared"),
+        ("Pure Vulkan", "vulkan", "shared"),
+        ("Adaptive (Shared RT)", "adaptive", "shared"),
+        ("Adaptive (Single RT AutoProf)", "adaptive", "auto_profile"),
+        ("Adaptive (Split Pre/Dec RT)", "adaptive", "split"),
     ]:
-        rt_pre = _make_qwen_runtime()
-        rt_dec = _make_qwen_runtime() if split_rt else rt_pre
+        rt_pre = _make_qwen_runtime(auto_profile=(rt_mode == "auto_profile"))
+        rt_dec = _make_qwen_runtime() if rt_mode == "split" else rt_pre
         if kind in ("cpu", "vulkan"):
             rt_pre.sticky_enter_preemptions = 10**9
             rt_dec.sticky_enter_preemptions = 10**9
@@ -1089,24 +1094,31 @@ def scenario5_multireq_mixed_arrival() -> dict[str, Any]:
     print(f"  {'Mode':>30} {'Pre P50':>9} {'Dec P50':>9} {'Total(ms)':>10} {'Pre GState':>11} {'Dec GState':>11}")
     with _gpu_load_factory(start_active=True):
         time.sleep(0.08)
-        for label, kind, split_rt in [
-            ("Pure CPU", "cpu", False),
-            ("Pure Vulkan", "vulkan", False),
-            ("Adaptive (Shared RT)", "adaptive", False),
-            ("Adaptive (Split Pre/Dec RT)", "adaptive", True),
+        for label, kind, rt_mode in [
+            ("Pure CPU", "cpu", "shared"),
+            ("Pure Vulkan", "vulkan", "shared"),
+            ("Adaptive (Shared RT)", "adaptive", "shared"),
+            ("Adaptive (Single RT AutoProf)", "adaptive", "auto_profile"),
+            ("Adaptive (Split Pre/Dec RT)", "adaptive", "split"),
         ]:
-            rt_pre = _make_qwen_runtime(gpu_fallback_mode="cost_aware", gpu_degraded_threshold=2.2)
-            rt_dec = _make_qwen_runtime(gpu_fallback_mode="cost_aware", gpu_degraded_threshold=2.2) if split_rt else rt_pre
+            rt_pre = _make_qwen_runtime(
+                gpu_fallback_mode="cost_aware",
+                gpu_degraded_threshold=2.2,
+                auto_profile=(rt_mode == "auto_profile"),
+            )
+            rt_dec = _make_qwen_runtime(gpu_fallback_mode="cost_aware", gpu_degraded_threshold=2.2) if rt_mode == "split" else rt_pre
+            p15_pre.runtime = rt_pre
+            p15_dec.runtime = rt_dec
             if kind in ("cpu", "vulkan"):
                 rt_pre.sticky_enter_preemptions = 10**9
                 rt_dec.sticky_enter_preemptions = 10**9
             else:
                 # Start sticky on GPU so cost_aware immediately evaluates contended GPU vs CPU on first batch.
-                rt_pre._enter_gpu_sticky(increment_backoff=False)
-                if split_rt:
-                    rt_dec._enter_gpu_sticky(increment_backoff=False)
-            p15_pre.runtime = rt_pre
-            p15_dec.runtime = rt_dec
+                pre_prof = p15_pre.resolve_profile()
+                dec_prof = p15_dec.resolve_profile()
+                rt_pre._enter_gpu_sticky(increment_backoff=False, profile=pre_prof)
+                if rt_mode == "split" or dec_prof != pre_prof:
+                    rt_dec._enter_gpu_sticky(increment_backoff=False, profile=dec_prof)
             runner15.zero_kv_caches(pool15, cfg15["num_layers"])
 
             ov_pre = cpu_ov15_pre if kind == "cpu" else (vk_ov15_pre if kind == "vulkan" else None)
@@ -1129,13 +1141,15 @@ def scenario5_multireq_mixed_arrival() -> dict[str, Any]:
                     runner15.run_decode_step(p15_dec, x15_dec, pos=pos, kv_slot=slot, overrides=ov_dec)
                     dec_t.append((time.perf_counter() - t0) * 1000.0)
             tot_ms = (time.perf_counter() - t_all0) * 1000.0
+            pre_gstate = rt_pre.snapshot(p15_pre.resolve_profile()).gpu_state
+            dec_gstate = rt_dec.snapshot(p15_dec.resolve_profile()).gpu_state
             row = {
                 "mode": label,
                 "pre_p50_ms": _percentile(pre_t, 50),
                 "dec_p50_ms": _percentile(dec_t, 50),
                 "total_ms": tot_ms,
-                "pre_gpu_state": rt_pre.gpu_state,
-                "dec_gpu_state": rt_dec.gpu_state,
+                "pre_gpu_state": pre_gstate,
+                "dec_gpu_state": dec_gstate,
             }
             rows_5b.append(row)
             print(
@@ -1160,7 +1174,19 @@ def main() -> None:
         action="store_true",
         help="Download Qwen2.5-1.5B-Instruct Q4_0 GGUF if missing",
     )
+    parser.add_argument(
+        "--download-qwen25-1.5b-q4km",
+        dest="download_qwen25_1_5b_q4km",
+        action="store_true",
+        help="Download Qwen2.5-1.5B-Instruct Q4_K_M GGUF if missing",
+    )
     parser.add_argument("--download-qwen25-3b", action="store_true", help="Download Qwen2.5-3B-Instruct Q4_0 GGUF if missing")
+    parser.add_argument(
+        "--download-qwen25-3b-q4km",
+        dest="download_qwen25_3b_q4km",
+        action="store_true",
+        help="Download Qwen2.5-3B-Instruct Q4_K_M GGUF if missing",
+    )
     parser.add_argument("--prompt", type=str, default="Explain what GPU contention is in two concise sentences.")
     parser.add_argument("--raw-prompt", action="store_true")
     parser.add_argument("--max-new-tokens", type=int, default=64)
@@ -1183,8 +1209,12 @@ def main() -> None:
             gguf_targets.append(str(download_qwen25_gguf("0.5b")))
         if args.download_qwen25_1_5b:
             gguf_targets.append(str(download_qwen25_gguf("1.5b")))
+        if args.download_qwen25_1_5b_q4km:
+            gguf_targets.append(str(download_qwen25_gguf("1.5b-q4_k_m")))
         if args.download_qwen25_3b:
             gguf_targets.append(str(download_qwen25_gguf("3b")))
+        if args.download_qwen25_3b_q4km:
+            gguf_targets.append(str(download_qwen25_gguf("3b-q4_k_m")))
         if not gguf_targets:
             cached_05 = default_qwen25_gguf_path("0.5b")
             if cached_05.is_file():

@@ -232,7 +232,6 @@ struct RuntimeState {
   int64_t healthy_probe_streak{0};
   double gpu_degraded_ts{0.0};
   int64_t gpu_backoff_level{0};
-  bool pending_vulkan_sync{false};
   int64_t total_ops_executed{0};
   int64_t total_gpu_sticky_ops{0};
   int64_t total_preemptions{0};
@@ -241,6 +240,92 @@ struct RuntimeState {
   int64_t total_gpu_recoveries{0};
   int64_t total_gpu_probes{0};
 };
+
+RuntimeState ParseRuntimeStateMap(const ffi::Map<ffi::String, ffi::Any> &m) {
+  RuntimeState rt;
+  if (auto opt = m.Get(ffi::String("state"))) {
+    rt.state = std::string(opt->cast<ffi::String>());
+  }
+  if (auto opt = m.Get(ffi::String("gpu_state"))) {
+    rt.gpu_state = std::string(opt->cast<ffi::String>());
+  }
+  if (auto opt = m.Get(ffi::String("cpu_slowdown_ema"))) {
+    rt.cpu_slowdown_ema = opt->cast<double>();
+  }
+  if (auto opt = m.Get(ffi::String("gpu_slowdown_ema"))) {
+    rt.gpu_slowdown_ema = opt->cast<double>();
+  }
+  if (auto opt = m.Get(ffi::String("consecutive_preemptions"))) {
+    rt.consecutive_preemptions = opt->cast<int64_t>();
+  }
+  if (auto opt = m.Get(ffi::String("consecutive_slow_ops"))) {
+    rt.consecutive_slow_ops = opt->cast<int64_t>();
+  }
+  if (auto opt = m.Get(ffi::String("sticky_ops_done"))) {
+    rt.sticky_ops_done = opt->cast<int64_t>();
+  }
+  if (auto opt = m.Get(ffi::String("sticky_enter_ts"))) {
+    rt.sticky_enter_ts = opt->cast<double>();
+  }
+  if (auto opt = m.Get(ffi::String("backoff_level"))) {
+    rt.backoff_level = opt->cast<int64_t>();
+  }
+  if (auto opt = m.Get(ffi::String("healthy_probe_streak"))) {
+    rt.healthy_probe_streak = opt->cast<int64_t>();
+  }
+  if (auto opt = m.Get(ffi::String("gpu_degraded_ts"))) {
+    rt.gpu_degraded_ts = opt->cast<double>();
+  }
+  if (auto opt = m.Get(ffi::String("gpu_backoff_level"))) {
+    rt.gpu_backoff_level = opt->cast<int64_t>();
+  }
+  if (auto opt = m.Get(ffi::String("total_ops_executed"))) {
+    rt.total_ops_executed = opt->cast<int64_t>();
+  }
+  if (auto opt = m.Get(ffi::String("total_gpu_sticky_ops"))) {
+    rt.total_gpu_sticky_ops = opt->cast<int64_t>();
+  }
+  if (auto opt = m.Get(ffi::String("total_preemptions"))) {
+    rt.total_preemptions = opt->cast<int64_t>();
+  }
+  if (auto opt = m.Get(ffi::String("total_recoveries"))) {
+    rt.total_recoveries = opt->cast<int64_t>();
+  }
+  if (auto opt = m.Get(ffi::String("total_gpu_degradations"))) {
+    rt.total_gpu_degradations = opt->cast<int64_t>();
+  }
+  if (auto opt = m.Get(ffi::String("total_gpu_recoveries"))) {
+    rt.total_gpu_recoveries = opt->cast<int64_t>();
+  }
+  if (auto opt = m.Get(ffi::String("total_gpu_probes"))) {
+    rt.total_gpu_probes = opt->cast<int64_t>();
+  }
+  return rt;
+}
+
+ffi::Map<ffi::String, ffi::Any> SerializeRuntimeState(const RuntimeState &rt) {
+  ffi::Map<ffi::String, ffi::Any> out;
+  out.Set("state", ffi::String(rt.state));
+  out.Set("gpu_state", ffi::String(rt.gpu_state));
+  out.Set("cpu_slowdown_ema", rt.cpu_slowdown_ema);
+  out.Set("gpu_slowdown_ema", rt.gpu_slowdown_ema);
+  out.Set("consecutive_preemptions", rt.consecutive_preemptions);
+  out.Set("consecutive_slow_ops", rt.consecutive_slow_ops);
+  out.Set("sticky_ops_done", rt.sticky_ops_done);
+  out.Set("sticky_enter_ts", rt.sticky_enter_ts);
+  out.Set("backoff_level", rt.backoff_level);
+  out.Set("healthy_probe_streak", rt.healthy_probe_streak);
+  out.Set("gpu_degraded_ts", rt.gpu_degraded_ts);
+  out.Set("gpu_backoff_level", rt.gpu_backoff_level);
+  out.Set("total_ops_executed", rt.total_ops_executed);
+  out.Set("total_gpu_sticky_ops", rt.total_gpu_sticky_ops);
+  out.Set("total_preemptions", rt.total_preemptions);
+  out.Set("total_recoveries", rt.total_recoveries);
+  out.Set("total_gpu_degradations", rt.total_gpu_degradations);
+  out.Set("total_gpu_recoveries", rt.total_gpu_recoveries);
+  out.Set("total_gpu_probes", rt.total_gpu_probes);
+  return out;
+}
 
 struct VkBatchAccum {
   Clock::time_point start_tp{};
@@ -891,53 +976,79 @@ public:
              std::chrono::duration<double>(Clock::now() - t_run_start).count();
     };
 
-    RuntimeState rt;
-    rt.state =
-        std::string(run_cfg.Get(ffi::String("state"))->cast<ffi::String>());
-    if (auto opt = run_cfg.Get(ffi::String("gpu_state"))) {
-      rt.gpu_state = std::string(opt->cast<ffi::String>());
+    std::string default_profile = "default";
+    if (auto opt = run_cfg.Get(ffi::String("default_profile"))) {
+      if (opt->type_index() != ffi::TypeIndex::kTVMFFINone) {
+        default_profile = std::string(opt->cast<ffi::String>());
+      }
     }
-    rt.cpu_slowdown_ema =
-        run_cfg.Get(ffi::String("cpu_slowdown_ema"))->cast<double>();
-    rt.gpu_slowdown_ema =
-        run_cfg.Get(ffi::String("gpu_slowdown_ema"))->cast<double>();
-    rt.consecutive_preemptions =
-        run_cfg.Get(ffi::String("consecutive_preemptions"))->cast<int64_t>();
-    rt.consecutive_slow_ops =
-        run_cfg.Get(ffi::String("consecutive_slow_ops"))->cast<int64_t>();
-    rt.sticky_ops_done =
-        run_cfg.Get(ffi::String("sticky_ops_done"))->cast<int64_t>();
-    rt.sticky_enter_ts =
-        run_cfg.Get(ffi::String("sticky_enter_ts"))->cast<double>();
-    rt.backoff_level =
-        run_cfg.Get(ffi::String("backoff_level"))->cast<int64_t>();
-    rt.healthy_probe_streak =
-        run_cfg.Get(ffi::String("healthy_probe_streak"))->cast<int64_t>();
-    if (auto opt = run_cfg.Get(ffi::String("gpu_degraded_ts"))) {
-      rt.gpu_degraded_ts = opt->cast<double>();
+
+    std::vector<std::string> profile_names;
+    std::vector<RuntimeState> profile_states;
+    std::unordered_map<std::string, int32_t> profile_name_to_idx;
+    auto register_profile = [&](const std::string &pname,
+                                RuntimeState st) -> int32_t {
+      auto it = profile_name_to_idx.find(pname);
+      if (it != profile_name_to_idx.end()) {
+        profile_states[it->second] = std::move(st);
+        return it->second;
+      }
+      const int32_t idx = static_cast<int32_t>(profile_names.size());
+      profile_names.push_back(pname);
+      profile_states.push_back(std::move(st));
+      profile_name_to_idx.emplace(pname, idx);
+      return idx;
+    };
+
+    if (auto opt_profs = run_cfg.Get(ffi::String("profiles"))) {
+      if (opt_profs->type_index() != ffi::TypeIndex::kTVMFFINone) {
+        const auto prof_map =
+            opt_profs->cast<ffi::Map<ffi::String, ffi::Any>>();
+        if (auto opt_def = prof_map.Get(ffi::String(default_profile))) {
+          register_profile(
+              default_profile,
+              ParseRuntimeStateMap(
+                  opt_def->cast<ffi::Map<ffi::String, ffi::Any>>()));
+        } else {
+          register_profile(default_profile, ParseRuntimeStateMap(run_cfg));
+        }
+        for (const auto &kv : prof_map) {
+          const std::string pname = std::string(kv.first);
+          if (pname == default_profile) {
+            continue;
+          }
+          register_profile(
+              pname, ParseRuntimeStateMap(
+                         kv.second.cast<ffi::Map<ffi::String, ffi::Any>>()));
+        }
+      } else {
+        register_profile(default_profile, ParseRuntimeStateMap(run_cfg));
+      }
+    } else {
+      register_profile(default_profile, ParseRuntimeStateMap(run_cfg));
     }
-    if (auto opt = run_cfg.Get(ffi::String("gpu_backoff_level"))) {
-      rt.gpu_backoff_level = opt->cast<int64_t>();
+
+    std::vector<int32_t> op_profile_ids(ops_.size(), 0);
+    if (auto opt_op_profs = run_cfg.Get(ffi::String("op_profiles"))) {
+      if (opt_op_profs->type_index() != ffi::TypeIndex::kTVMFFINone) {
+        const auto arr = opt_op_profs->cast<ffi::Array<ffi::String>>();
+        TVM_FFI_CHECK_EQ(arr.size(), ops_.size(), ValueError)
+            << "op_profiles length must match pipeline op count";
+        for (size_t i = 0; i < ops_.size(); ++i) {
+          const std::string pname = std::string(arr[i]);
+          auto it = profile_name_to_idx.find(pname);
+          if (it == profile_name_to_idx.end()) {
+            op_profile_ids[i] = register_profile(pname, RuntimeState{});
+          } else {
+            op_profile_ids[i] = it->second;
+          }
+        }
+      }
     }
-    rt.pending_vulkan_sync =
+
+    bool pending_vulkan_sync =
         run_cfg.Get(ffi::String("pending_vulkan_sync"))->cast<bool>();
-    rt.total_ops_executed =
-        run_cfg.Get(ffi::String("total_ops_executed"))->cast<int64_t>();
-    rt.total_gpu_sticky_ops =
-        run_cfg.Get(ffi::String("total_gpu_sticky_ops"))->cast<int64_t>();
-    rt.total_preemptions =
-        run_cfg.Get(ffi::String("total_preemptions"))->cast<int64_t>();
-    rt.total_recoveries =
-        run_cfg.Get(ffi::String("total_recoveries"))->cast<int64_t>();
-    if (auto opt = run_cfg.Get(ffi::String("total_gpu_degradations"))) {
-      rt.total_gpu_degradations = opt->cast<int64_t>();
-    }
-    if (auto opt = run_cfg.Get(ffi::String("total_gpu_recoveries"))) {
-      rt.total_gpu_recoveries = opt->cast<int64_t>();
-    }
-    if (auto opt = run_cfg.Get(ffi::String("total_gpu_probes"))) {
-      rt.total_gpu_probes = opt->cast<int64_t>();
-    }
+    int32_t pending_batch_profile_idx = pending_vulkan_sync ? 0 : -1;
 
     const bool run_gpu_busy =
         run_cfg.Get(ffi::String("gpu_busy"))->cast<bool>();
@@ -1107,19 +1218,22 @@ public:
 
     struct FlushGuard {
       int32_t device_id;
-      RuntimeState *rt;
+      bool *pending_vulkan_sync;
+      int32_t *pending_batch_profile_idx;
       double *flush_ms;
       ~FlushGuard() {
-        if (rt->pending_vulkan_sync) {
+        if (*pending_vulkan_sync) {
           const auto f0 = Clock::now();
           SyncVulkanUMA(device_id);
-          rt->pending_vulkan_sync = false;
+          *pending_vulkan_sync = false;
+          *pending_batch_profile_idx = -1;
           *flush_ms +=
               std::chrono::duration<double, std::milli>(Clock::now() - f0)
                   .count();
         }
       }
-    } flush_guard{rt_cfg_.vulkan_device_id, &rt, &flush_ms};
+    } flush_guard{rt_cfg_.vulkan_device_id, &pending_vulkan_sync,
+                  &pending_batch_profile_idx, &flush_ms};
 
     std::vector<InterruptedWorker> interrupted;
     interrupted.reserve(16);
@@ -1127,6 +1241,8 @@ public:
     for (size_t idx = 0; idx < ops_.size(); ++idx) {
       NativeOp &op = *ops_[idx];
       const OpOverride &ov = op_overrides[idx];
+      const int32_t prof_idx = op_profile_ids[idx];
+      RuntimeState &rt = profile_states[prof_idx];
       const auto t_op0 = Clock::now();
       const double now_s = virtual_clock_s();
 
@@ -1165,6 +1281,19 @@ public:
       const bool op_gpu_busy_now =
           run_gpu_busy ||
           (gpu_busy_ptr != nullptr && LoadVolatileInt32(gpu_busy_ptr) != 0);
+      if (pending_vulkan_sync && pending_batch_profile_idx >= 0 &&
+          pending_batch_profile_idx != prof_idx) {
+        const auto f0 = Clock::now();
+        SyncVulkanUMA(rt_cfg_.vulkan_device_id);
+        const auto f1 = Clock::now();
+        const int32_t prev_prof = pending_batch_profile_idx;
+        pending_vulkan_sync = false;
+        pending_batch_profile_idx = -1;
+        flush_ms += std::chrono::duration<double, std::milli>(f1 - f0).count();
+        FinishVkBatch(rt_cfg_, &profile_states[prev_prof], &vk_batch, f1,
+                      virtual_clock_s(), vk_batch_scale, cpu_batch_scale,
+                      /*update_gpu_ema=*/!op_gpu_busy_now, op_gpu_busy_now);
+      }
       const bool has_manual_override = ov.HasManualOverride();
 
       if (!op_gpu_busy_now) {
@@ -1196,7 +1325,7 @@ public:
 
       bool default_defer = false;
       if (rt_cfg_.batch_vulkan_ops && idx + 1 < ops_.size() &&
-          rt.state == "gpu_sticky") {
+          op_profile_ids[idx + 1] == prof_idx && rt.state == "gpu_sticky") {
         const NativeOp &next_op = *ops_[idx + 1];
         const OpOverride &next_ov = op_overrides[idx + 1];
         if (CanUseGpu(rt_cfg_, rt, next_op, op_gpu_busy_now) &&
@@ -1235,19 +1364,23 @@ public:
       } else {
         auto peeked =
             PeekStartDevice(rt_cfg_, rt, op, op_gpu_busy_now, now_s, eff_policy,
-                            rt.pending_vulkan_sync || defer_vulkan_sync);
+                            pending_vulkan_sync || defer_vulkan_sync);
         start_dev = std::move(peeked.first);
         reason_override = std::move(peeked.second);
       }
 
-      if (start_dev == "cpu" && rt.pending_vulkan_sync) {
+      if (start_dev == "cpu" && pending_vulkan_sync) {
         const auto f0 = Clock::now();
         SyncVulkanUMA(rt_cfg_.vulkan_device_id);
         const auto f1 = Clock::now();
-        rt.pending_vulkan_sync = false;
+        const int32_t batch_prof = pending_batch_profile_idx >= 0
+                                       ? pending_batch_profile_idx
+                                       : prof_idx;
+        pending_vulkan_sync = false;
+        pending_batch_profile_idx = -1;
         flush_ms += std::chrono::duration<double, std::milli>(f1 - f0).count();
-        FinishVkBatch(rt_cfg_, &rt, &vk_batch, f1, virtual_clock_s(),
-                      vk_batch_scale, cpu_batch_scale,
+        FinishVkBatch(rt_cfg_, &profile_states[batch_prof], &vk_batch, f1,
+                      virtual_clock_s(), vk_batch_scale, cpu_batch_scale,
                       /*update_gpu_ema=*/!op_gpu_busy_now, op_gpu_busy_now);
       }
 
@@ -1256,7 +1389,7 @@ public:
       const bool use_exec_policy = !has_split_or_timer;
       const bool overlap_gpu =
           ov.has_overlap_gpu ? ov.overlap_gpu : run_overlap_gpu;
-      const bool had_pending_batch = rt.pending_vulkan_sync;
+      const bool had_pending_batch = pending_vulkan_sync;
       const bool want_defer = defer_vulkan_sync && start_dev == "vulkan" &&
                               rt_cfg_.batch_vulkan_ops;
       const bool gpu_quarantined =
@@ -1302,17 +1435,20 @@ public:
           AccumulateVkBatchOp(&vk_batch, op, t_vk0,
                               eff_policy.enable_online_gpu_ema,
                               op_gpu_busy_now);
-          rt.pending_vulkan_sync = true;
+          pending_vulkan_sync = true;
+          pending_batch_profile_idx = prof_idx;
         } else if (had_pending_batch) {
           AccumulateVkBatchOp(&vk_batch, op, t_vk0,
                               eff_policy.enable_online_gpu_ema,
                               op_gpu_busy_now);
-          rt.pending_vulkan_sync = false;
+          pending_vulkan_sync = false;
+          pending_batch_profile_idx = -1;
           FinishVkBatch(rt_cfg_, &rt, &vk_batch, t_vk1, virtual_clock_s(),
                         vk_batch_scale, cpu_batch_scale,
                         /*update_gpu_ema=*/true, op_gpu_busy_now);
         } else {
-          rt.pending_vulkan_sync = false;
+          pending_vulkan_sync = false;
+          pending_batch_profile_idx = -1;
           vk_batch.Clear();
           if (op.cost.calibrated && eff_policy.enable_online_gpu_ema &&
               !op_gpu_busy_now) {
@@ -1577,7 +1713,8 @@ public:
           TVM_FFI_CHECK(op.vk_available, RuntimeError)
               << "Vulkan device is unavailable for handoff of " << gpu_tiles
               << " remaining tiles on op '" << op.name << "'";
-          rt.pending_vulkan_sync = false;
+          pending_vulkan_sync = false;
+          pending_batch_profile_idx = -1;
           vk_batch.Clear();
           if (has_mon_tel && mon_tel.overlapped_gpu) {
             vk_kernel_ms = mon_tel.vk_kernel_ms;
@@ -1795,23 +1932,27 @@ public:
                 static_cast<int64_t>(partial_tiles_resumed));
         rec.Set("overlapped_gpu", used_overlap);
         rec.Set("deferred_vulkan_sync", deferred_sync_res);
+        rec.Set("profile", ffi::String(profile_names[prof_idx]));
         records_arr.push_back(std::move(rec));
       }
     }
 
     // Ensure pending GPU batch is flushed before computing total_ms and
     // returning CPU-coherent buffers.
-    if (rt.pending_vulkan_sync) {
+    if (pending_vulkan_sync) {
       const bool end_gpu_busy =
           run_gpu_busy ||
           (gpu_busy_ptr != nullptr && LoadVolatileInt32(gpu_busy_ptr) != 0);
       const auto f0 = Clock::now();
       SyncVulkanUMA(rt_cfg_.vulkan_device_id);
       const auto f1 = Clock::now();
-      rt.pending_vulkan_sync = false;
+      const int32_t batch_prof =
+          pending_batch_profile_idx >= 0 ? pending_batch_profile_idx : 0;
+      pending_vulkan_sync = false;
+      pending_batch_profile_idx = -1;
       flush_ms += std::chrono::duration<double, std::milli>(f1 - f0).count();
-      FinishVkBatch(rt_cfg_, &rt, &vk_batch, f1, virtual_clock_s(),
-                    vk_batch_scale, cpu_batch_scale,
+      FinishVkBatch(rt_cfg_, &profile_states[batch_prof], &vk_batch, f1,
+                    virtual_clock_s(), vk_batch_scale, cpu_batch_scale,
                     /*update_gpu_ema=*/!end_gpu_busy, end_gpu_busy);
     }
     const double total_ms =
@@ -1827,6 +1968,13 @@ public:
       op_gpu_obs.push_back(op->cost.num_gpu_observations);
     }
 
+    const RuntimeState &primary_rt = profile_states[0];
+    ffi::Map<ffi::String, ffi::Any> profiles_out;
+    for (size_t p = 0; p < profile_names.size(); ++p) {
+      profiles_out.Set(ffi::String(profile_names[p]),
+                       SerializeRuntimeState(profile_states[p]));
+    }
+
     ffi::Map<ffi::String, ffi::Any> res;
     res.Set("total_ms", total_ms);
     res.Set("vulkan_flush_ms", flush_ms);
@@ -1834,26 +1982,27 @@ public:
     res.Set("num_preempted_ops", num_preempted);
     res.Set("num_gpu_sticky_ops", num_sticky);
     res.Set("num_cpu_probe_ops", num_probes);
-    res.Set("state", ffi::String(rt.state));
-    res.Set("gpu_state", ffi::String(rt.gpu_state));
-    res.Set("cpu_slowdown_ema", rt.cpu_slowdown_ema);
-    res.Set("gpu_slowdown_ema", rt.gpu_slowdown_ema);
-    res.Set("consecutive_preemptions", rt.consecutive_preemptions);
-    res.Set("consecutive_slow_ops", rt.consecutive_slow_ops);
-    res.Set("sticky_ops_done", rt.sticky_ops_done);
-    res.Set("sticky_enter_ts", rt.sticky_enter_ts);
-    res.Set("backoff_level", rt.backoff_level);
-    res.Set("healthy_probe_streak", rt.healthy_probe_streak);
-    res.Set("gpu_degraded_ts", rt.gpu_degraded_ts);
-    res.Set("gpu_backoff_level", rt.gpu_backoff_level);
-    res.Set("pending_vulkan_sync", rt.pending_vulkan_sync);
-    res.Set("total_ops_executed", rt.total_ops_executed);
-    res.Set("total_gpu_sticky_ops", rt.total_gpu_sticky_ops);
-    res.Set("total_preemptions", rt.total_preemptions);
-    res.Set("total_recoveries", rt.total_recoveries);
-    res.Set("total_gpu_degradations", rt.total_gpu_degradations);
-    res.Set("total_gpu_recoveries", rt.total_gpu_recoveries);
-    res.Set("total_gpu_probes", rt.total_gpu_probes);
+    res.Set("state", ffi::String(primary_rt.state));
+    res.Set("gpu_state", ffi::String(primary_rt.gpu_state));
+    res.Set("cpu_slowdown_ema", primary_rt.cpu_slowdown_ema);
+    res.Set("gpu_slowdown_ema", primary_rt.gpu_slowdown_ema);
+    res.Set("consecutive_preemptions", primary_rt.consecutive_preemptions);
+    res.Set("consecutive_slow_ops", primary_rt.consecutive_slow_ops);
+    res.Set("sticky_ops_done", primary_rt.sticky_ops_done);
+    res.Set("sticky_enter_ts", primary_rt.sticky_enter_ts);
+    res.Set("backoff_level", primary_rt.backoff_level);
+    res.Set("healthy_probe_streak", primary_rt.healthy_probe_streak);
+    res.Set("gpu_degraded_ts", primary_rt.gpu_degraded_ts);
+    res.Set("gpu_backoff_level", primary_rt.gpu_backoff_level);
+    res.Set("pending_vulkan_sync", pending_vulkan_sync);
+    res.Set("total_ops_executed", primary_rt.total_ops_executed);
+    res.Set("total_gpu_sticky_ops", primary_rt.total_gpu_sticky_ops);
+    res.Set("total_preemptions", primary_rt.total_preemptions);
+    res.Set("total_recoveries", primary_rt.total_recoveries);
+    res.Set("total_gpu_degradations", primary_rt.total_gpu_degradations);
+    res.Set("total_gpu_recoveries", primary_rt.total_gpu_recoveries);
+    res.Set("total_gpu_probes", primary_rt.total_gpu_probes);
+    res.Set("profiles", std::move(profiles_out));
     res.Set("op_gpu_emas", op_gpu_emas);
     res.Set("op_gpu_obs", op_gpu_obs);
     if (return_records) {

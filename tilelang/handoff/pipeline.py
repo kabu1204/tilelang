@@ -25,6 +25,7 @@ from .uma import UMABufferPair, alloc_uma_tensor_pair, sync_vulkan_uma
 DevicePreference = Literal["cpu", "gpu_sticky", "cpu_probe"]
 GpuHealthState = Literal["healthy", "degraded", "probe"]
 GpuFallbackMode = Literal["threshold", "cost_aware"]
+DEFAULT_PROFILE = "default"
 
 _NATIVE_PIPELINE_FNS_RESOLVED = False
 _CREATE_PIPELINE_FN: Any = None
@@ -45,6 +46,7 @@ _NATIVE_SUPPORTED_OVERRIDE_KEYS = frozenset(
         "overlap_gpu",
         "policy",
         "scalars",
+        "profile",
     }
 )
 
@@ -122,6 +124,77 @@ def _policy_to_dict(policy: AdaptiveHandoffPolicy) -> dict[str, Any]:
     }
 
 
+@dataclass
+class WorkloadProfileState:
+    """Per-workload-profile CPU hysteresis and GPU health state inside :class:`HandoffRuntime`."""
+
+    state: DevicePreference = "cpu"
+    gpu_state: GpuHealthState = "healthy"
+    cpu_slowdown_ema: float = 1.0
+    gpu_slowdown_ema: float = 1.0
+    consecutive_preemptions: int = 0
+    consecutive_slow_ops: int = 0
+    sticky_ops_done: int = 0
+    sticky_enter_ts: float = 0.0
+    backoff_level: int = 0
+    healthy_probe_streak: int = 0
+    gpu_degraded_ts: float = 0.0
+    gpu_backoff_level: int = 0
+    total_ops_executed: int = 0
+    total_gpu_sticky_ops: int = 0
+    total_preemptions: int = 0
+    total_recoveries: int = 0
+    total_gpu_degradations: int = 0
+    total_gpu_recoveries: int = 0
+    total_gpu_probes: int = 0
+
+
+def _serialize_profile_state(ps: WorkloadProfileState) -> dict[str, Any]:
+    return {
+        "state": ps.state,
+        "gpu_state": ps.gpu_state,
+        "cpu_slowdown_ema": float(ps.cpu_slowdown_ema),
+        "gpu_slowdown_ema": float(ps.gpu_slowdown_ema),
+        "consecutive_preemptions": int(ps.consecutive_preemptions),
+        "consecutive_slow_ops": int(ps.consecutive_slow_ops),
+        "sticky_ops_done": int(ps.sticky_ops_done),
+        "sticky_enter_ts": float(ps.sticky_enter_ts),
+        "backoff_level": int(ps.backoff_level),
+        "healthy_probe_streak": int(ps.healthy_probe_streak),
+        "gpu_degraded_ts": float(ps.gpu_degraded_ts),
+        "gpu_backoff_level": int(ps.gpu_backoff_level),
+        "total_ops_executed": int(ps.total_ops_executed),
+        "total_gpu_sticky_ops": int(ps.total_gpu_sticky_ops),
+        "total_preemptions": int(ps.total_preemptions),
+        "total_recoveries": int(ps.total_recoveries),
+        "total_gpu_degradations": int(ps.total_gpu_degradations),
+        "total_gpu_recoveries": int(ps.total_gpu_recoveries),
+        "total_gpu_probes": int(ps.total_gpu_probes),
+    }
+
+
+def _apply_serialized_profile_state(ps: WorkloadProfileState, raw: Mapping[str, Any]) -> None:
+    ps.state = str(raw["state"])  # type: ignore[assignment]
+    ps.gpu_state = str(raw["gpu_state"])  # type: ignore[assignment]
+    ps.cpu_slowdown_ema = float(raw["cpu_slowdown_ema"])
+    ps.gpu_slowdown_ema = float(raw["gpu_slowdown_ema"])
+    ps.consecutive_preemptions = int(raw["consecutive_preemptions"])
+    ps.consecutive_slow_ops = int(raw["consecutive_slow_ops"])
+    ps.sticky_ops_done = int(raw["sticky_ops_done"])
+    ps.sticky_enter_ts = float(raw["sticky_enter_ts"])
+    ps.backoff_level = int(raw["backoff_level"])
+    ps.healthy_probe_streak = int(raw["healthy_probe_streak"])
+    ps.gpu_degraded_ts = float(raw["gpu_degraded_ts"])
+    ps.gpu_backoff_level = int(raw["gpu_backoff_level"])
+    ps.total_ops_executed = int(raw["total_ops_executed"])
+    ps.total_gpu_sticky_ops = int(raw["total_gpu_sticky_ops"])
+    ps.total_preemptions = int(raw["total_preemptions"])
+    ps.total_recoveries = int(raw["total_recoveries"])
+    ps.total_gpu_degradations = int(raw["total_gpu_degradations"])
+    ps.total_gpu_recoveries = int(raw["total_gpu_recoveries"])
+    ps.total_gpu_probes = int(raw["total_gpu_probes"])
+
+
 @dataclass(frozen=True)
 class RuntimeSnapshot:
     """Point-in-time health and state summary of :class:`HandoffRuntime`."""
@@ -141,6 +214,7 @@ class RuntimeSnapshot:
     total_gpu_degradations: int = 0
     total_gpu_recoveries: int = 0
     total_gpu_probes: int = 0
+    profile: str = DEFAULT_PROFILE
 
 
 @dataclass
@@ -157,6 +231,7 @@ class PipelineOpSpec:
     out_indices: tuple[int, ...] = ()
     scalar_name_to_idx: dict[str, int] = field(default_factory=dict)
     n_params: int = 0
+    profile: str | None = None
 
 
 @dataclass
@@ -169,6 +244,7 @@ class PipelineOpRecord:
     runtime_state_after: DevicePreference
     start_device: Literal["cpu", "vulkan"]
     deferred_vulkan_sync: bool
+    profile: str = DEFAULT_PROFILE
 
 
 @dataclass
@@ -190,10 +266,11 @@ class PipelineResult:
     num_gpu_degradations: int = 0
     num_gpu_recoveries: int = 0
     num_gpu_probes: int = 0
+    profile: str = DEFAULT_PROFILE
 
 
 class HandoffRuntime:
-    """Cross-operator adaptive runtime with Schmitt-trigger sticky hysteresis and recovery backoff."""
+    """Cross-operator adaptive runtime with Schmitt-trigger sticky hysteresis, recovery backoff, and workload profiles."""
 
     def __init__(
         self,
@@ -221,6 +298,9 @@ class HandoffRuntime:
         batch_vulkan_ops: bool = True,
         sticky_on_deadline: bool = False,
         sticky_enter_slow_ops: int | None = None,
+        auto_profile: bool = False,
+        auto_profile_speedup_threshold: float = 5.0,
+        auto_profile_op_vk_ms_threshold: float = 0.15,
         clock: Callable[[], float] | None = None,
     ) -> None:
         if sticky_enter_slowdown <= 1.0:
@@ -270,6 +350,10 @@ class HandoffRuntime:
             raise ValueError(f"max_vulkan_batch_expected_ms must be > 0 or None, got {max_vulkan_batch_expected_ms}")
         if sticky_enter_slow_ops is not None and sticky_enter_slow_ops < 1:
             raise ValueError(f"sticky_enter_slow_ops must be >= 1 or None, got {sticky_enter_slow_ops}")
+        if auto_profile_speedup_threshold <= 1.0:
+            raise ValueError(f"auto_profile_speedup_threshold must be > 1.0, got {auto_profile_speedup_threshold}")
+        if auto_profile_op_vk_ms_threshold <= 0.0:
+            raise ValueError(f"auto_profile_op_vk_ms_threshold must be > 0.0, got {auto_profile_op_vk_ms_threshold}")
 
         self.policy = policy if policy is not None else AdaptiveHandoffPolicy()
         self.vulkan_device_id = int(vulkan_device_id)
@@ -296,21 +380,14 @@ class HandoffRuntime:
         self.batch_vulkan_ops = bool(batch_vulkan_ops)
         self.sticky_on_deadline = bool(sticky_on_deadline)
         self.sticky_enter_slow_ops: int | None = int(sticky_enter_slow_ops) if sticky_enter_slow_ops is not None else None
+        self.auto_profile: bool = bool(auto_profile)
+        self.auto_profile_speedup_threshold: float = float(auto_profile_speedup_threshold)
+        self.auto_profile_op_vk_ms_threshold: float = float(auto_profile_op_vk_ms_threshold)
         self._clock: Callable[[], float] = clock if clock is not None else time.perf_counter
 
-        self.state: DevicePreference = "cpu"
-        self.gpu_state: GpuHealthState = "healthy"
-        self.cpu_slowdown_ema: float = 1.0
-        self.gpu_slowdown_ema: float = 1.0
-        self._consecutive_preemptions: int = 0
-        self._consecutive_slow_ops: int = 0
-        self._sticky_ops_done: int = 0
-        self._sticky_enter_ts: float = 0.0
-        self._backoff_level: int = 0
-        self._healthy_probe_streak: int = 0
-        self._gpu_degraded_ts: float = 0.0
-        self._gpu_backoff_level: int = 0
+        self._profiles: dict[str, WorkloadProfileState] = {DEFAULT_PROFILE: WorkloadProfileState()}
         self._pending_vulkan_sync: bool = False
+        self._vk_batch_profile: str = DEFAULT_PROFILE
 
         self._vk_batch_start_perf: float = 0.0
         self._vk_batch_expected_var_ms: float = 0.0
@@ -321,28 +398,225 @@ class HandoffRuntime:
         self._active_vk_batch_scale: float = 1.0
         self._active_cpu_batch_scale: float = 1.0
 
-        self._total_ops_executed: int = 0
-        self._total_gpu_sticky_ops: int = 0
-        self._total_preemptions: int = 0
-        self._total_recoveries: int = 0
-        self._total_gpu_degradations: int = 0
-        self._total_gpu_recoveries: int = 0
-        self._total_gpu_probes: int = 0
+    @property
+    def _default_ps(self) -> WorkloadProfileState:
+        return self._profiles[DEFAULT_PROFILE]
 
-    def _effective_cooldown_ms(self) -> float:
+    @property
+    def profile_names(self) -> tuple[str, ...]:
+        """Return names of all workload profiles tracked by this runtime."""
+        return tuple(self._profiles.keys())
+
+    def get_profile_state(self, profile: str = DEFAULT_PROFILE) -> WorkloadProfileState:
+        """Return (creating on demand) the mutable :class:`WorkloadProfileState` for ``profile``."""
+        if not isinstance(profile, str) or not profile:
+            raise ValueError(f"profile must be a non-empty string, got {profile!r}")
+        ps = self._profiles.get(profile)
+        if ps is None:
+            ps = WorkloadProfileState()
+            self._profiles[profile] = ps
+        return ps
+
+    def classify_workload_profile(self, cpu_ms: float, vk_ms: float, *, num_ops: int = 1) -> str:
+        """Classify a workload into ``'auto_high'`` or ``'auto_low'`` from GPU advantage and per-op compute density."""
+        speedup = float(cpu_ms) / max(0.05, float(vk_ms))
+        if speedup >= self.auto_profile_speedup_threshold:
+            return "auto_high"
+        if num_ops >= 2 and (float(vk_ms) / float(num_ops)) >= self.auto_profile_op_vk_ms_threshold:
+            return "auto_high"
+        return "auto_low"
+
+    def resolve_profile_name(
+        self,
+        profile: str | None = None,
+        *,
+        cpu_ms: float | None = None,
+        vk_ms: float | None = None,
+    ) -> str:
+        """Resolve an explicit or automatic workload profile name."""
+        if profile is not None and profile != "auto":
+            if not isinstance(profile, str) or not profile:
+                raise ValueError(f"profile must be a non-empty string or None, got {profile!r}")
+            return profile
+        if (profile == "auto" or self.auto_profile) and cpu_ms is not None and vk_ms is not None and cpu_ms > 0.0 and vk_ms > 0.0:
+            return self.classify_workload_profile(cpu_ms, vk_ms)
+        return DEFAULT_PROFILE
+
+    # Backward-compatible attribute proxies for the default profile.
+    @property
+    def state(self) -> DevicePreference:
+        return self._default_ps.state
+
+    @state.setter
+    def state(self, val: DevicePreference) -> None:
+        self._default_ps.state = val
+
+    @property
+    def gpu_state(self) -> GpuHealthState:
+        return self._default_ps.gpu_state
+
+    @gpu_state.setter
+    def gpu_state(self, val: GpuHealthState) -> None:
+        self._default_ps.gpu_state = val
+
+    @property
+    def cpu_slowdown_ema(self) -> float:
+        return self._default_ps.cpu_slowdown_ema
+
+    @cpu_slowdown_ema.setter
+    def cpu_slowdown_ema(self, val: float) -> None:
+        self._default_ps.cpu_slowdown_ema = val
+
+    @property
+    def gpu_slowdown_ema(self) -> float:
+        return self._default_ps.gpu_slowdown_ema
+
+    @gpu_slowdown_ema.setter
+    def gpu_slowdown_ema(self, val: float) -> None:
+        self._default_ps.gpu_slowdown_ema = val
+
+    @property
+    def _consecutive_preemptions(self) -> int:
+        return self._default_ps.consecutive_preemptions
+
+    @_consecutive_preemptions.setter
+    def _consecutive_preemptions(self, val: int) -> None:
+        self._default_ps.consecutive_preemptions = val
+
+    @property
+    def _consecutive_slow_ops(self) -> int:
+        return self._default_ps.consecutive_slow_ops
+
+    @_consecutive_slow_ops.setter
+    def _consecutive_slow_ops(self, val: int) -> None:
+        self._default_ps.consecutive_slow_ops = val
+
+    @property
+    def _sticky_ops_done(self) -> int:
+        return self._default_ps.sticky_ops_done
+
+    @_sticky_ops_done.setter
+    def _sticky_ops_done(self, val: int) -> None:
+        self._default_ps.sticky_ops_done = val
+
+    @property
+    def _sticky_enter_ts(self) -> float:
+        return self._default_ps.sticky_enter_ts
+
+    @_sticky_enter_ts.setter
+    def _sticky_enter_ts(self, val: float) -> None:
+        self._default_ps.sticky_enter_ts = val
+
+    @property
+    def _backoff_level(self) -> int:
+        return self._default_ps.backoff_level
+
+    @_backoff_level.setter
+    def _backoff_level(self, val: int) -> None:
+        self._default_ps.backoff_level = val
+
+    @property
+    def _healthy_probe_streak(self) -> int:
+        return self._default_ps.healthy_probe_streak
+
+    @_healthy_probe_streak.setter
+    def _healthy_probe_streak(self, val: int) -> None:
+        self._default_ps.healthy_probe_streak = val
+
+    @property
+    def _gpu_degraded_ts(self) -> float:
+        return self._default_ps.gpu_degraded_ts
+
+    @_gpu_degraded_ts.setter
+    def _gpu_degraded_ts(self, val: float) -> None:
+        self._default_ps.gpu_degraded_ts = val
+
+    @property
+    def _gpu_backoff_level(self) -> int:
+        return self._default_ps.gpu_backoff_level
+
+    @_gpu_backoff_level.setter
+    def _gpu_backoff_level(self, val: int) -> None:
+        self._default_ps.gpu_backoff_level = val
+
+    @property
+    def _total_ops_executed(self) -> int:
+        return self._default_ps.total_ops_executed
+
+    @_total_ops_executed.setter
+    def _total_ops_executed(self, val: int) -> None:
+        self._default_ps.total_ops_executed = val
+
+    @property
+    def _total_gpu_sticky_ops(self) -> int:
+        return self._default_ps.total_gpu_sticky_ops
+
+    @_total_gpu_sticky_ops.setter
+    def _total_gpu_sticky_ops(self, val: int) -> None:
+        self._default_ps.total_gpu_sticky_ops = val
+
+    @property
+    def _total_preemptions(self) -> int:
+        return self._default_ps.total_preemptions
+
+    @_total_preemptions.setter
+    def _total_preemptions(self, val: int) -> None:
+        self._default_ps.total_preemptions = val
+
+    @property
+    def _total_recoveries(self) -> int:
+        return self._default_ps.total_recoveries
+
+    @_total_recoveries.setter
+    def _total_recoveries(self, val: int) -> None:
+        self._default_ps.total_recoveries = val
+
+    @property
+    def _total_gpu_degradations(self) -> int:
+        return self._default_ps.total_gpu_degradations
+
+    @_total_gpu_degradations.setter
+    def _total_gpu_degradations(self, val: int) -> None:
+        self._default_ps.total_gpu_degradations = val
+
+    @property
+    def _total_gpu_recoveries(self) -> int:
+        return self._default_ps.total_gpu_recoveries
+
+    @_total_gpu_recoveries.setter
+    def _total_gpu_recoveries(self, val: int) -> None:
+        self._default_ps.total_gpu_recoveries = val
+
+    @property
+    def _total_gpu_probes(self) -> int:
+        return self._default_ps.total_gpu_probes
+
+    @_total_gpu_probes.setter
+    def _total_gpu_probes(self, val: int) -> None:
+        self._default_ps.total_gpu_probes = val
+
+    def _effective_cooldown_ms(self, ps: WorkloadProfileState | None = None) -> float:
+        p = self._default_ps if ps is None else ps
         if self.sticky_cooldown_ms <= 0.0:
             return 0.0
-        return min(self.max_sticky_cooldown_ms, self.sticky_cooldown_ms * (2**self._backoff_level))
+        return min(self.max_sticky_cooldown_ms, self.sticky_cooldown_ms * (2**p.backoff_level))
 
-    def _effective_gpu_cooldown_ms(self) -> float:
+    def _effective_gpu_cooldown_ms(self, ps: WorkloadProfileState | None = None) -> float:
+        p = self._default_ps if ps is None else ps
         if self.gpu_cooldown_ms <= 0.0:
             return 0.0
-        return min(self.max_gpu_cooldown_ms, self.gpu_cooldown_ms * (2**self._gpu_backoff_level))
+        return min(self.max_gpu_cooldown_ms, self.gpu_cooldown_ms * (2**p.gpu_backoff_level))
 
-    def _gpu_cooldown_ready_for_probe(self, now_s: float | None = None) -> bool:
+    def _gpu_cooldown_ready_for_probe(
+        self,
+        now_s: float | None = None,
+        *,
+        ps: WorkloadProfileState | None = None,
+    ) -> bool:
+        p = self._default_ps if ps is None else ps
         cur = self._clock() if now_s is None else now_s
-        elapsed_ms = (cur - self._gpu_degraded_ts) * 1000.0
-        return elapsed_ms >= self._effective_gpu_cooldown_ms()
+        elapsed_ms = (cur - p.gpu_degraded_ts) * 1000.0
+        return elapsed_ms >= self._effective_gpu_cooldown_ms(p)
 
     def _clear_vk_batch(self) -> None:
         self._vk_batch_start_perf = 0.0
@@ -352,17 +626,24 @@ class HandoffRuntime:
         self._vk_batch_op_count = 0
         self._vk_batch_valid = False
 
-    def _enter_gpu_degraded(self, now_s: float, *, increment_backoff: bool) -> None:
-        if self.gpu_state != "degraded" and not increment_backoff:
-            self._total_gpu_degradations += 1
-        self.gpu_state = "degraded"
-        self._gpu_backoff_level = (self._gpu_backoff_level + 1) if increment_backoff else 0
-        self._gpu_degraded_ts = now_s
-        self.state = "cpu"
-        self._sticky_ops_done = 0
-        self._healthy_probe_streak = 0
-        self._consecutive_slow_ops = 0
-        self._consecutive_preemptions = 0
+    def _enter_gpu_degraded(
+        self,
+        now_s: float,
+        *,
+        increment_backoff: bool,
+        ps: WorkloadProfileState | None = None,
+    ) -> None:
+        p = self._default_ps if ps is None else ps
+        if p.gpu_state != "degraded" and not increment_backoff:
+            p.total_gpu_degradations += 1
+        p.gpu_state = "degraded"
+        p.gpu_backoff_level = (p.gpu_backoff_level + 1) if increment_backoff else 0
+        p.gpu_degraded_ts = now_s
+        p.state = "cpu"
+        p.sticky_ops_done = 0
+        p.healthy_probe_streak = 0
+        p.consecutive_slow_ops = 0
+        p.consecutive_preemptions = 0
 
     def _apply_gpu_observation(
         self,
@@ -373,37 +654,39 @@ class HandoffRuntime:
         *,
         now_s: float,
         gpu_busy_now: bool,
+        ps: WorkloadProfileState | None = None,
     ) -> bool:
+        p = self._default_ps if ps is None else ps
         if gpu_busy_now or expected_var_ms < self.min_gpu_ema_vk_ms or expected_var_ms <= 0.1:
             return False
         actual_var = max(0.05, float(actual_ms) - float(fixed_ms))
         obs_ratio = max(0.5, min(10.0, actual_var / float(expected_var_ms)))
-        est_cpu_ms = float(expected_cpu_ms) * max(1.0, self.cpu_slowdown_ema)
+        est_cpu_ms = float(expected_cpu_ms) * max(1.0, p.cpu_slowdown_ema)
 
-        if self.gpu_state == "probe":
-            self._total_gpu_probes += 1
+        if p.gpu_state == "probe":
+            p.total_gpu_probes += 1
             recovered = obs_ratio <= self.gpu_recovery_threshold
             if not recovered and self.gpu_fallback_mode == "cost_aware" and expected_cpu_ms > 0.0:
                 recovered = (float(fixed_ms) + float(expected_var_ms) * obs_ratio) < est_cpu_ms * 0.85
             if recovered:
-                self.gpu_slowdown_ema = obs_ratio
-                self.gpu_state = "healthy"
-                self._gpu_backoff_level = 0
-                self._total_gpu_recoveries += 1
+                p.gpu_slowdown_ema = obs_ratio
+                p.gpu_state = "healthy"
+                p.gpu_backoff_level = 0
+                p.total_gpu_recoveries += 1
             else:
-                self.gpu_slowdown_ema = max(0.5, min(10.0, max(obs_ratio, self.gpu_degraded_threshold)))
-                self._enter_gpu_degraded(now_s, increment_backoff=True)
+                p.gpu_slowdown_ema = max(0.5, min(10.0, max(obs_ratio, self.gpu_degraded_threshold)))
+                self._enter_gpu_degraded(now_s, increment_backoff=True, ps=p)
             return True
 
         a = self.gpu_ema_alpha
-        self.gpu_slowdown_ema = max(0.5, min(10.0, a * obs_ratio + (1.0 - a) * self.gpu_slowdown_ema))
+        p.gpu_slowdown_ema = max(0.5, min(10.0, a * obs_ratio + (1.0 - a) * p.gpu_slowdown_ema))
         gpu_worse = (
             True
             if (self.gpu_fallback_mode != "cost_aware" or expected_cpu_ms <= 0.0)
-            else ((float(fixed_ms) + float(expected_var_ms) * self.gpu_slowdown_ema) >= est_cpu_ms)
+            else ((float(fixed_ms) + float(expected_var_ms) * p.gpu_slowdown_ema) >= est_cpu_ms)
         )
-        if self.gpu_slowdown_ema >= self.gpu_degraded_threshold and gpu_worse:
-            self._enter_gpu_degraded(now_s, increment_backoff=False)
+        if p.gpu_slowdown_ema >= self.gpu_degraded_threshold and gpu_worse:
+            self._enter_gpu_degraded(now_s, increment_backoff=False, ps=p)
         return True
 
     def _accumulate_vk_batch_op(
@@ -413,6 +696,7 @@ class HandoffRuntime:
         start_perf: float,
         enable_ema: bool,
         gpu_busy_now: bool,
+        profile: str = DEFAULT_PROFILE,
     ) -> None:
         if self._vk_batch_op_count == 0:
             self._vk_batch_start_perf = start_perf
@@ -420,6 +704,7 @@ class HandoffRuntime:
             self._vk_batch_expected_cpu_ms = 0.0
             self._vk_batch_fixed_ms = 0.0
             self._vk_batch_valid = True
+            self._vk_batch_profile = profile
         self._vk_batch_op_count += 1
         if cost_model is None or not enable_ema or gpu_busy_now:
             self._vk_batch_valid = False
@@ -442,6 +727,7 @@ class HandoffRuntime:
         fixed = self._vk_batch_fixed_ms
         op_count = self._vk_batch_op_count
         valid = self._vk_batch_valid
+        batch_profile = self._vk_batch_profile
         self._clear_vk_batch()
         if op_count >= 2:
             exp_var *= self._active_vk_batch_scale
@@ -455,6 +741,7 @@ class HandoffRuntime:
                 actual_batch_ms,
                 now_s=now_s,
                 gpu_busy_now=gpu_busy_now,
+                ps=self.get_profile_state(batch_profile),
             )
         return False
 
@@ -469,76 +756,104 @@ class HandoffRuntime:
         self._finish_vk_batch(end_perf=t_end, now_s=self._clock(), update_gpu_ema=update_gpu_ema)
         return (t_end - t0) * 1000.0
 
-    def reset(self) -> None:
-        """Flush pending GPU work and reset all health EMAs, hysteresis state, and counters."""
-        self.flush_vulkan(update_gpu_ema=False)
-        self._clear_vk_batch()
-        self.state = "cpu"
-        self.gpu_state = "healthy"
-        self.cpu_slowdown_ema = 1.0
-        self.gpu_slowdown_ema = 1.0
-        self._consecutive_preemptions = 0
-        self._consecutive_slow_ops = 0
-        self._sticky_ops_done = 0
-        self._sticky_enter_ts = 0.0
-        self._backoff_level = 0
-        self._healthy_probe_streak = 0
-        self._gpu_degraded_ts = 0.0
-        self._gpu_backoff_level = 0
-        self._total_ops_executed = 0
-        self._total_gpu_sticky_ops = 0
-        self._total_preemptions = 0
-        self._total_recoveries = 0
-        self._total_gpu_degradations = 0
-        self._total_gpu_recoveries = 0
-        self._total_gpu_probes = 0
-        self._active_vk_batch_scale = 1.0
-        self._active_cpu_batch_scale = 1.0
+    def reset(self, profile: str | None = None) -> None:
+        """Flush pending GPU work and reset health EMAs, hysteresis state, and counters.
 
-    def snapshot(self) -> RuntimeSnapshot:
-        """Return an immutable snapshot of current runtime state and telemetry."""
+        When ``profile`` is ``None``, all profiles are reset and non-default profiles are cleared.
+        When ``profile`` is specified, only that workload profile is reset.
+        """
+        if profile is None:
+            self.flush_vulkan(update_gpu_ema=False)
+            self._clear_vk_batch()
+            self._profiles = {DEFAULT_PROFILE: WorkloadProfileState()}
+            self._vk_batch_profile = DEFAULT_PROFILE
+            self._active_vk_batch_scale = 1.0
+            self._active_cpu_batch_scale = 1.0
+            return
+        if not isinstance(profile, str) or not profile:
+            raise ValueError(f"profile must be a non-empty string or None, got {profile!r}")
+        if self._pending_vulkan_sync and self._vk_batch_profile == profile:
+            self.flush_vulkan(update_gpu_ema=False)
+        self._profiles[profile] = WorkloadProfileState()
+
+    def snapshot(self, profile: str | None = None) -> RuntimeSnapshot:
+        """Return an immutable snapshot of current runtime state for ``profile`` (default: ``'default'``)."""
+        pname = DEFAULT_PROFILE if profile is None else profile
+        ps = self._profiles.get(pname)
+        if ps is None:
+            ps = WorkloadProfileState()
         return RuntimeSnapshot(
-            state=self.state,
-            cpu_slowdown_ema=self.cpu_slowdown_ema,
-            gpu_slowdown_ema=self.gpu_slowdown_ema,
-            sticky_ops_done=self._sticky_ops_done,
-            backoff_level=self._backoff_level,
-            pending_vulkan_sync=self._pending_vulkan_sync,
-            total_ops_executed=self._total_ops_executed,
-            total_gpu_sticky_ops=self._total_gpu_sticky_ops,
-            total_preemptions=self._total_preemptions,
-            total_recoveries=self._total_recoveries,
-            gpu_state=self.gpu_state,
-            gpu_backoff_level=self._gpu_backoff_level,
-            total_gpu_degradations=self._total_gpu_degradations,
-            total_gpu_recoveries=self._total_gpu_recoveries,
-            total_gpu_probes=self._total_gpu_probes,
+            state=ps.state,
+            cpu_slowdown_ema=ps.cpu_slowdown_ema,
+            gpu_slowdown_ema=ps.gpu_slowdown_ema,
+            sticky_ops_done=ps.sticky_ops_done,
+            backoff_level=ps.backoff_level,
+            pending_vulkan_sync=(self._pending_vulkan_sync and self._vk_batch_profile == pname),
+            total_ops_executed=ps.total_ops_executed,
+            total_gpu_sticky_ops=ps.total_gpu_sticky_ops,
+            total_preemptions=ps.total_preemptions,
+            total_recoveries=ps.total_recoveries,
+            gpu_state=ps.gpu_state,
+            gpu_backoff_level=ps.gpu_backoff_level,
+            total_gpu_degradations=ps.total_gpu_degradations,
+            total_gpu_recoveries=ps.total_gpu_recoveries,
+            total_gpu_probes=ps.total_gpu_probes,
+            profile=pname,
         )
 
-    def _cooldown_ready_for_probe(self, ops_done: int | None = None) -> bool:
-        done = self._sticky_ops_done if ops_done is None else ops_done
+    def snapshots(self) -> dict[str, RuntimeSnapshot]:
+        """Return immutable snapshots for every tracked workload profile."""
+        return {pname: self.snapshot(pname) for pname in self._profiles}
+
+    def _cooldown_ready_for_probe(
+        self,
+        ops_done: int | None = None,
+        *,
+        ps: WorkloadProfileState | None = None,
+    ) -> bool:
+        p = self._default_ps if ps is None else ps
+        done = p.sticky_ops_done if ops_done is None else ops_done
         if done < self.min_sticky_ops:
             return False
-        elapsed_ms = (self._clock() - self._sticky_enter_ts) * 1000.0
-        return elapsed_ms >= self._effective_cooldown_ms()
+        elapsed_ms = (self._clock() - p.sticky_enter_ts) * 1000.0
+        return elapsed_ms >= self._effective_cooldown_ms(p)
 
-    def _can_use_gpu(self, executor: PreemptiveTileHandoffExecutor, gpu_busy_now: bool) -> bool:
-        if gpu_busy_now or not executor.vulkan_device.exist or self.gpu_state == "degraded":
+    def _can_use_gpu(
+        self,
+        executor: PreemptiveTileHandoffExecutor,
+        gpu_busy_now: bool,
+        *,
+        ps: WorkloadProfileState | None = None,
+    ) -> bool:
+        p = self._default_ps if ps is None else ps
+        if gpu_busy_now or not executor.vulkan_device.exist or p.gpu_state == "degraded":
             return False
-        if self.gpu_state == "probe":
+        if p.gpu_state == "probe":
             return True
-        return self.gpu_fallback_mode == "cost_aware" or self.gpu_slowdown_ema < self.gpu_degraded_threshold
+        return self.gpu_fallback_mode == "cost_aware" or p.gpu_slowdown_ema < self.gpu_degraded_threshold
 
-    def _enter_gpu_sticky(self, *, increment_backoff: bool) -> None:
-        self.state = "gpu_sticky"
-        self._sticky_ops_done = 0
-        self._healthy_probe_streak = 0
-        self._consecutive_slow_ops = 0
-        if increment_backoff:
-            self._backoff_level += 1
+    def _enter_gpu_sticky(
+        self,
+        *,
+        increment_backoff: bool,
+        profile: str | None = None,
+        ps: WorkloadProfileState | None = None,
+    ) -> None:
+        if ps is not None:
+            p = ps
+        elif profile is not None:
+            p = self.get_profile_state(profile)
         else:
-            self._backoff_level = 0
-        self._sticky_enter_ts = self._clock()
+            p = self._default_ps
+        p.state = "gpu_sticky"
+        p.sticky_ops_done = 0
+        p.healthy_probe_streak = 0
+        p.consecutive_slow_ops = 0
+        if increment_backoff:
+            p.backoff_level += 1
+        else:
+            p.backoff_level = 0
+        p.sticky_enter_ts = self._clock()
 
     def _should_keep_small_op_on_cpu(
         self,
@@ -547,12 +862,14 @@ class HandoffRuntime:
         *,
         use_uma: bool,
         in_active_gpu_batch: bool,
+        ps: WorkloadProfileState | None = None,
     ) -> bool:
+        p = self._default_ps if ps is None else ps
         if use_uma and self.batch_vulkan_ops and in_active_gpu_batch:
             return False
         if cost_model is None:
             return False
-        eff_cpu_ms = cost_model.cpu_base_ms * max(1.0, self.cpu_slowdown_ema)
+        eff_cpu_ms = cost_model.cpu_base_ms * max(1.0, p.cpu_slowdown_ema)
         vk_ms = cost_model.estimate_vk_remaining_ms(1.0)
         return cost_model.cpu_base_ms < policy.min_cpu_ms_for_handoff and eff_cpu_ms <= vk_ms
 
@@ -565,19 +882,29 @@ class HandoffRuntime:
         policy: AdaptiveHandoffPolicy | None = None,
         cost_model: HandoffCostModel | None = None,
         in_active_gpu_batch: bool = False,
+        profile: str | None = None,
     ) -> tuple[Literal["cpu", "vulkan"], str | None]:
         """Preview the start device for ``executor`` without mutating runtime state."""
         eff_policy = policy if policy is not None else self.policy
-        if not self._can_use_gpu(executor, gpu_busy):
+        prof_name = self.resolve_profile_name(
+            profile,
+            cpu_ms=cost_model.cpu_base_ms if cost_model is not None else None,
+            vk_ms=(cost_model.vk_fixed_ms + cost_model.vk_full_ms) if cost_model is not None else None,
+        )
+        ps = self._profiles.get(prof_name)
+        if ps is None:
+            ps = WorkloadProfileState()
+        if not self._can_use_gpu(executor, gpu_busy, ps=ps):
             return "cpu", None
-        if self.state == "gpu_sticky":
-            if self._cooldown_ready_for_probe():
+        if ps.state == "gpu_sticky":
+            if self._cooldown_ready_for_probe(ps=ps):
                 return "cpu", None
-            if self.gpu_state != "probe" and self._should_keep_small_op_on_cpu(
+            if ps.gpu_state != "probe" and self._should_keep_small_op_on_cpu(
                 eff_policy,
                 cost_model,
                 use_uma=use_uma,
                 in_active_gpu_batch=in_active_gpu_batch,
+                ps=ps,
             ):
                 return "cpu", None
             return "vulkan", "sticky_gpu"
@@ -597,6 +924,7 @@ class HandoffRuntime:
         num_cpu_threads: int | None = None,
         overlap_gpu: bool = True,
         defer_vulkan_sync: bool = False,
+        profile: str | None = None,
         **run_kwargs: Any,
     ) -> PipelineOpRecord:
         """Execute a single operator through the cross-op hysteresis runtime and update EMAs."""
@@ -604,6 +932,14 @@ class HandoffRuntime:
         exec_mode: ExecutionMode = "uma" if use_uma else ("prestaged" if use_prestaged else "ondemand")
         active_model = cost_model if cost_model is not None else executor.get_cost_model(exec_mode, num_cpu_threads)
         gpu_busy_now = gpu_busy or (gpu_busy_flag is not None and int(gpu_busy_flag[0].item()) != 0)
+        prof_name = self.resolve_profile_name(
+            profile,
+            cpu_ms=active_model.cpu_base_ms if active_model is not None else None,
+            vk_ms=(active_model.vk_fixed_ms + active_model.vk_full_ms) if active_model is not None else None,
+        )
+        if self._pending_vulkan_sync and self._vk_batch_profile != prof_name:
+            self.flush_vulkan(update_gpu_ema=not gpu_busy_now)
+        ps = self.get_profile_state(prof_name)
 
         has_manual_override = (
             any(run_kwargs.get(k) is not None for k in ("tile_split", "k_split", "preempt_after_ms", "start_device"))
@@ -613,29 +949,25 @@ class HandoffRuntime:
         now_s = self._clock()
 
         if not gpu_busy_now:
-            if self.gpu_state == "degraded" and self.enable_gpu_recovery and self._gpu_cooldown_ready_for_probe(now_s):
-                self.gpu_state = "probe"
-            elif (
-                self.gpu_state == "healthy"
-                and self.gpu_fallback_mode == "threshold"
-                and self.gpu_slowdown_ema >= self.gpu_degraded_threshold
-            ):
-                self._enter_gpu_degraded(now_s, increment_backoff=False)
+            if ps.gpu_state == "degraded" and self.enable_gpu_recovery and self._gpu_cooldown_ready_for_probe(now_s, ps=ps):
+                ps.gpu_state = "probe"
+            elif ps.gpu_state == "healthy" and self.gpu_fallback_mode == "threshold" and ps.gpu_slowdown_ema >= self.gpu_degraded_threshold:
+                self._enter_gpu_degraded(now_s, increment_backoff=False, ps=ps)
 
         if not has_manual_override:
-            if gpu_busy_now or self.gpu_state == "degraded":
-                if self.state != "cpu":
-                    self.state = "cpu"
-                    self._sticky_ops_done = 0
-                    self._healthy_probe_streak = 0
-                    self._consecutive_slow_ops = 0
-            elif self.state == "gpu_sticky" and self._cooldown_ready_for_probe():
-                self.state = "cpu_probe"
+            if gpu_busy_now or ps.gpu_state == "degraded":
+                if ps.state != "cpu":
+                    ps.state = "cpu"
+                    ps.sticky_ops_done = 0
+                    ps.healthy_probe_streak = 0
+                    ps.consecutive_slow_ops = 0
+            elif ps.state == "gpu_sticky" and self._cooldown_ready_for_probe(ps=ps):
+                ps.state = "cpu_probe"
 
-        state_before = self.state
+        state_before = ps.state
 
-        if active_model is not None and eff_policy.enable_online_gpu_ema and self.gpu_state != "probe":
-            active_model.gpu_slowdown_ema = max(0.5, min(10.0, self.gpu_slowdown_ema))
+        if active_model is not None and eff_policy.enable_online_gpu_ema and ps.gpu_state != "probe":
+            active_model.gpu_slowdown_ema = max(0.5, min(10.0, ps.gpu_slowdown_ema))
 
         if has_manual_override:
             forward_kwargs = dict(run_kwargs)
@@ -650,6 +982,7 @@ class HandoffRuntime:
                 policy=eff_policy,
                 cost_model=active_model,
                 in_active_gpu_batch=bool(self._pending_vulkan_sync or defer_vulkan_sync),
+                profile=prof_name,
             )
 
         if start_dev == "cpu" and self._pending_vulkan_sync:
@@ -666,8 +999,8 @@ class HandoffRuntime:
 
         had_pending_batch = self._pending_vulkan_sync
         want_defer = bool(defer_vulkan_sync and start_dev == "vulkan" and use_uma and self.batch_vulkan_ops)
-        gpu_quarantined = (not has_manual_override) and (self.gpu_state == "degraded")
-        monitor_gpu_ema_override = 1.0 if self.gpu_state == "probe" else None
+        gpu_quarantined = (not has_manual_override) and (ps.gpu_state == "degraded")
+        monitor_gpu_ema_override = 1.0 if ps.gpu_state == "probe" else None
 
         t_op_perf = time.perf_counter()
         if forward_kwargs is None:
@@ -708,17 +1041,18 @@ class HandoffRuntime:
                 **forward_kwargs,
             )
 
-        self._total_ops_executed += 1
+        ps.total_ops_executed += 1
 
         if start_dev == "vulkan":
-            self._sticky_ops_done += 1
-            self._total_gpu_sticky_ops += 1
+            ps.sticky_ops_done += 1
+            ps.total_gpu_sticky_ops += 1
             if result.deferred_vulkan_sync:
                 self._accumulate_vk_batch_op(
                     active_model,
                     start_perf=t_op_perf,
                     enable_ema=bool(eff_policy.enable_online_gpu_ema),
                     gpu_busy_now=gpu_busy_now,
+                    profile=prof_name,
                 )
                 self._pending_vulkan_sync = True
             elif had_pending_batch:
@@ -727,6 +1061,7 @@ class HandoffRuntime:
                     start_perf=t_op_perf,
                     enable_ema=bool(eff_policy.enable_online_gpu_ema),
                     gpu_busy_now=gpu_busy_now,
+                    profile=prof_name,
                 )
                 self._pending_vulkan_sync = False
                 self._finish_vk_batch(
@@ -747,8 +1082,9 @@ class HandoffRuntime:
                         vk_tot,
                         now_s=self._clock(),
                         gpu_busy_now=gpu_busy_now,
+                        ps=ps,
                     ):
-                        active_model.gpu_slowdown_ema = self.gpu_slowdown_ema
+                        active_model.gpu_slowdown_ema = ps.gpu_slowdown_ema
                         active_model.num_gpu_observations += 1
         else:
             if result.preempted:
@@ -773,9 +1109,9 @@ class HandoffRuntime:
                         obs_cpu_slow = 1.0
 
             if obs_cpu_slow is not None:
-                self.cpu_slowdown_ema = max(
+                ps.cpu_slowdown_ema = max(
                     1.0,
-                    min(20.0, self.ema_alpha * obs_cpu_slow + (1.0 - self.ema_alpha) * self.cpu_slowdown_ema),
+                    min(20.0, self.ema_alpha * obs_cpu_slow + (1.0 - self.ema_alpha) * ps.cpu_slowdown_ema),
                 )
 
             if (
@@ -797,12 +1133,13 @@ class HandoffRuntime:
                     vk_tot,
                     now_s=self._clock(),
                     gpu_busy_now=gpu_busy_now,
+                    ps=ps,
                 ):
-                    active_model.gpu_slowdown_ema = self.gpu_slowdown_ema
+                    active_model.gpu_slowdown_ema = ps.gpu_slowdown_ema
                     active_model.num_gpu_observations += 1
 
             if preempted_for_congestion:
-                self._total_preemptions += 1
+                ps.total_preemptions += 1
 
             if state_before == "cpu_probe":
                 if result.trigger_reason == "bypass_small_op" and self.sticky_enter_slow_ops is None:
@@ -810,57 +1147,58 @@ class HandoffRuntime:
                 elif (
                     preempted_for_congestion or small_op_stalled or (obs_cpu_slow is not None and obs_cpu_slow > self.sticky_exit_slowdown)
                 ):
-                    if self._can_use_gpu(executor, gpu_busy_now):
-                        self._enter_gpu_sticky(increment_backoff=True)
+                    if self._can_use_gpu(executor, gpu_busy_now, ps=ps):
+                        self._enter_gpu_sticky(increment_backoff=True, ps=ps)
                     else:
-                        self._backoff_level += 1
-                        self._sticky_ops_done = 0
-                        self._healthy_probe_streak = 0
-                        self._sticky_enter_ts = self._clock()
-                        self.state = "cpu"
+                        ps.backoff_level += 1
+                        ps.sticky_ops_done = 0
+                        ps.healthy_probe_streak = 0
+                        ps.sticky_enter_ts = self._clock()
+                        ps.state = "cpu"
                 else:
-                    self._healthy_probe_streak += 1
+                    ps.healthy_probe_streak += 1
                     needed_probes = (
                         max(self.recovery_confirm_probes, self.sticky_enter_slow_ops)
                         if (result.trigger_reason == "bypass_small_op" and self.sticky_enter_slow_ops is not None)
                         else self.recovery_confirm_probes
                     )
-                    if self._healthy_probe_streak >= needed_probes:
-                        self.state = "cpu"
-                        self._backoff_level = 0
-                        self._consecutive_preemptions = 0
-                        self._consecutive_slow_ops = 0
-                        self._sticky_ops_done = 0
-                        self._healthy_probe_streak = 0
-                        self._total_recoveries += 1
+                    if ps.healthy_probe_streak >= needed_probes:
+                        ps.state = "cpu"
+                        ps.backoff_level = 0
+                        ps.consecutive_preemptions = 0
+                        ps.consecutive_slow_ops = 0
+                        ps.sticky_ops_done = 0
+                        ps.healthy_probe_streak = 0
+                        ps.total_recoveries += 1
             elif state_before == "cpu":
                 if preempted_for_congestion:
-                    self._consecutive_preemptions += 1
-                    self._consecutive_slow_ops = 0
-                    if self._consecutive_preemptions >= self.sticky_enter_preemptions and self._can_use_gpu(executor, gpu_busy_now):
-                        self._enter_gpu_sticky(increment_backoff=False)
+                    ps.consecutive_preemptions += 1
+                    ps.consecutive_slow_ops = 0
+                    if ps.consecutive_preemptions >= self.sticky_enter_preemptions and self._can_use_gpu(executor, gpu_busy_now, ps=ps):
+                        self._enter_gpu_sticky(increment_backoff=False, ps=ps)
                 elif not result.preempted and (result.trigger_reason != "bypass_small_op" or self.sticky_enter_slow_ops is not None):
                     if result.trigger_reason != "bypass_small_op":
-                        self._consecutive_preemptions = 0
+                        ps.consecutive_preemptions = 0
                     if self.sticky_enter_slow_ops is not None and obs_cpu_slow is not None:
                         if obs_cpu_slow >= self.sticky_enter_slowdown:
-                            self._consecutive_slow_ops += 1
+                            ps.consecutive_slow_ops += 1
                             if (
-                                self._consecutive_slow_ops >= self.sticky_enter_slow_ops
-                                and self.cpu_slowdown_ema >= self.sticky_enter_slowdown
-                                and self._can_use_gpu(executor, gpu_busy_now)
+                                ps.consecutive_slow_ops >= self.sticky_enter_slow_ops
+                                and ps.cpu_slowdown_ema >= self.sticky_enter_slowdown
+                                and self._can_use_gpu(executor, gpu_busy_now, ps=ps)
                             ):
-                                self._enter_gpu_sticky(increment_backoff=False)
+                                self._enter_gpu_sticky(increment_backoff=False, ps=ps)
                         else:
-                            self._consecutive_slow_ops = 0
+                            ps.consecutive_slow_ops = 0
 
         return PipelineOpRecord(
             name=name,
             result=result,
             runtime_state_before=state_before,
-            runtime_state_after=self.state,
+            runtime_state_after=ps.state,
             start_device=start_dev,
             deferred_vulkan_sync=result.deferred_vulkan_sync,
+            profile=prof_name,
         )
 
 
@@ -874,13 +1212,17 @@ class HandoffPipeline:
         use_uma: bool = True,
         vulkan_device_id: int = 0,
         use_native_runner: bool | Literal["auto"] = "auto",
+        profile: str | None = None,
     ) -> None:
         if use_native_runner not in ("auto", True, False):
             raise ValueError(f"use_native_runner must be 'auto', True, or False, got {use_native_runner!r}")
+        if profile is not None and (not isinstance(profile, str) or not profile):
+            raise ValueError(f"profile must be a non-empty string or None, got {profile!r}")
         self.runtime = runtime if runtime is not None else HandoffRuntime(vulkan_device_id=vulkan_device_id)
         self.use_uma = bool(use_uma)
         self.vulkan_device_id = int(vulkan_device_id)
         self.use_native_runner: bool | Literal["auto"] = use_native_runner
+        self.profile: str | None = profile
 
         self._ops: list[PipelineOpSpec] = []
         self._op_names: set[str] = set()
@@ -999,12 +1341,15 @@ class HandoffPipeline:
         *,
         scalars: dict[int | str, Any] | None = None,
         policy: AdaptiveHandoffPolicy | None = None,
+        profile: str | None = None,
     ) -> HandoffPipeline:
         """Append an operator stage to the pipeline, binding named input and output slots."""
         if name in self._op_names:
             raise ValueError(f"Duplicate pipeline operator name: {name!r}")
         if executor.vulkan_device_id != self.vulkan_device_id:
             raise ValueError(f"Executor {name!r} targets vulkan:{executor.vulkan_device_id}, expected vulkan:{self.vulkan_device_id}")
+        if profile is not None and (not isinstance(profile, str) or not profile):
+            raise ValueError(f"profile must be a non-empty string or None, got {profile!r}")
 
         in_buf_indices = executor._in_buf_indices
         out_indices = tuple(executor.grid_info.out_indices)
@@ -1039,6 +1384,7 @@ class HandoffPipeline:
                 out_indices=out_indices,
                 scalar_name_to_idx=dict(executor._scalar_name_to_idx),
                 n_params=executor._n_total_params,
+                profile=profile,
             )
         )
         self._op_names.add(name)
@@ -1449,6 +1795,75 @@ class HandoffPipeline:
             return tuple(terminal)
         return self._ops[-1].outputs
 
+    def resolve_profile(
+        self,
+        *,
+        num_cpu_threads: int | None = None,
+        profile: str | None = None,
+    ) -> str:
+        """Resolve this pipeline's effective workload profile name (explicit, auto-classified, or ``'default'``)."""
+        if profile is not None and profile != "auto":
+            if not isinstance(profile, str) or not profile:
+                raise ValueError(f"profile must be a non-empty string or None, got {profile!r}")
+            return profile
+        if self.profile is not None and self.profile != "auto":
+            return self.profile
+        if profile == "auto" or self.profile == "auto" or self.runtime.auto_profile:
+            exec_mode: ExecutionMode = "uma" if self.use_uma else "ondemand"
+            raw_sum_cpu = 0.0
+            raw_sum_vk = 0.0
+            raw_fixed_vk = 0.0
+            calibrated_ops = 0
+            for op in self._ops:
+                eff_threads = op.executor._resolve_active_threads(num_cpu_threads)
+                model = op.executor.get_cost_model(exec_mode, eff_threads)
+                if model is not None:
+                    raw_sum_cpu += float(model.cpu_base_ms)
+                    raw_sum_vk += float(model.vk_full_ms)
+                    raw_fixed_vk = max(raw_fixed_vk, float(model.vk_fixed_ms))
+                    calibrated_ops += 1
+            if calibrated_ops > 0 and raw_sum_cpu > 0.0 and (raw_sum_vk > 0.0 or raw_fixed_vk > 0.0):
+                scale_cpu = self._cpu_batch_scale if len(self._ops) >= 2 else 1.0
+                scale_vk = self._vk_batch_scale if len(self._ops) >= 2 else 1.0
+                est_cpu = raw_sum_cpu * scale_cpu
+                est_vk = raw_fixed_vk + raw_sum_vk * scale_vk
+                return self.runtime.classify_workload_profile(est_cpu, est_vk, num_ops=len(self._ops))
+        return DEFAULT_PROFILE
+
+    def _resolve_op_profiles(
+        self,
+        *,
+        num_cpu_threads: int | None,
+        run_profile: str | None,
+        op_overrides: dict[str, dict[str, Any]] | None,
+    ) -> tuple[str, list[str], bool]:
+        pipeline_profile = self.resolve_profile(num_cpu_threads=num_cpu_threads, profile=run_profile)
+        overrides = op_overrides or {}
+        exec_mode: ExecutionMode = "uma" if self.use_uma else "ondemand"
+        op_profiles: list[str] = []
+        has_mixed = False
+        for op in self._ops:
+            ov = overrides.get(op.name)
+            raw_p = ov.get("profile") if (ov is not None and ov.get("profile") is not None) else op.profile
+            if raw_p is None:
+                resolved = pipeline_profile
+            elif raw_p == "auto":
+                eff_threads = op.executor._resolve_active_threads(num_cpu_threads)
+                model = op.executor.get_cost_model(exec_mode, eff_threads)
+                resolved = self.runtime.resolve_profile_name(
+                    "auto",
+                    cpu_ms=model.cpu_base_ms if model is not None else None,
+                    vk_ms=(model.vk_fixed_ms + model.vk_full_ms) if model is not None else None,
+                )
+            else:
+                if not isinstance(raw_p, str) or not raw_p:
+                    raise ValueError(f"Op {op.name!r} profile must be a non-empty string or None, got {raw_p!r}")
+                resolved = raw_p
+            if resolved != pipeline_profile:
+                has_mixed = True
+            op_profiles.append(resolved)
+        return pipeline_profile, op_profiles, has_mixed
+
     def _should_defer_sync_for_op(
         self,
         idx: int,
@@ -1456,26 +1871,31 @@ class HandoffPipeline:
         gpu_busy_now: bool,
         op_overrides: dict[str, dict[str, Any]],
         num_cpu_threads: int | None = None,
+        cur_profile: str = DEFAULT_PROFILE,
+        next_profile: str | None = None,
     ) -> bool:
         if not (self.use_uma and self.runtime.batch_vulkan_ops):
             return False
         if idx + 1 >= len(self._ops):
             return False
-        if self.runtime.state != "gpu_sticky":
+        if next_profile is not None and next_profile != cur_profile:
+            return False
+        ps = self.runtime.get_profile_state(cur_profile)
+        if ps.state != "gpu_sticky":
             return False
         next_op = self._ops[idx + 1]
-        if not self.runtime._can_use_gpu(next_op.executor, gpu_busy_now):
+        if not self.runtime._can_use_gpu(next_op.executor, gpu_busy_now, ps=ps):
             return False
         next_ov = op_overrides.get(next_op.name, {})
         if any(next_ov.get(k) is not None for k in ("tile_split", "k_split", "preempt_after_ms", "start_device")):
             return False
-        if self.runtime._cooldown_ready_for_probe(ops_done=self.runtime._sticky_ops_done + 1):
+        if self.runtime._cooldown_ready_for_probe(ops_done=ps.sticky_ops_done + 1, ps=ps):
             return False
         cur_op = self._ops[idx]
         cur_model = cur_op.executor.get_cost_model("uma" if self.use_uma else "ondemand", num_cpu_threads)
         if cur_model is not None:
             projected_var = (self.runtime._vk_batch_expected_var_ms + float(cur_model.vk_full_ms)) * self._vk_batch_scale
-            if self.runtime.gpu_state == "probe" and projected_var >= self.runtime.min_gpu_ema_vk_ms:
+            if ps.gpu_state == "probe" and projected_var >= self.runtime.min_gpu_ema_vk_ms:
                 return False
             if self.runtime.max_vulkan_batch_expected_ms is not None and projected_var >= self.runtime.max_vulkan_batch_expected_ms:
                 return False
@@ -1701,11 +2121,25 @@ class HandoffPipeline:
         policy: AdaptiveHandoffPolicy | None,
         op_overrides: dict[str, dict[str, Any]] | None,
         scalars: dict[str, Any] | None,
+        profile: str | None,
         return_op_records: bool,
         t_total0: float,
     ) -> PipelineResult:
         _, _, run_fn, _ = _resolve_native_pipeline_fns()
         rt = self.runtime
+
+        pipeline_profile, op_profiles, has_mixed_profiles = self._resolve_op_profiles(
+            num_cpu_threads=num_cpu_threads,
+            run_profile=profile,
+            op_overrides=op_overrides,
+        )
+        touched_profiles: list[str] = [pipeline_profile]
+        if has_mixed_profiles:
+            seen_p = {pipeline_profile}
+            for pname in op_profiles:
+                if pname not in seen_p:
+                    seen_p.add(pname)
+                    touched_profiles.append(pname)
 
         serialized_overrides: dict[str, Any] | None = None
         if op_overrides:
@@ -1713,6 +2147,9 @@ class HandoffPipeline:
             serialized_overrides = {}
             for op_name, ov in op_overrides.items():
                 ov_copy = dict(ov)
+                ov_copy.pop("profile", None)
+                if not ov_copy:
+                    continue
                 if "policy" in ov_copy and ov_copy["policy"] is not None:
                     ov_copy["policy"] = _policy_to_dict(ov_copy["policy"])
                 raw_scalars = ov.get("scalars")
@@ -1724,29 +2161,37 @@ class HandoffPipeline:
                         norm_map[s_name] = v
                     ov_copy["scalars"] = norm_map
                 serialized_overrides[op_name] = ov_copy
+            if not serialized_overrides:
+                serialized_overrides = None
+
+        primary_ps = rt.get_profile_state(pipeline_profile)
+        profiles_payload = {pname: _serialize_profile_state(rt.get_profile_state(pname)) for pname in touched_profiles}
 
         run_cfg = {
             "now_ts": float(rt._clock()),
-            "state": rt.state,
-            "gpu_state": rt.gpu_state,
-            "cpu_slowdown_ema": float(rt.cpu_slowdown_ema),
-            "gpu_slowdown_ema": float(rt.gpu_slowdown_ema),
-            "consecutive_preemptions": int(rt._consecutive_preemptions),
-            "consecutive_slow_ops": int(rt._consecutive_slow_ops),
-            "sticky_ops_done": int(rt._sticky_ops_done),
-            "sticky_enter_ts": float(rt._sticky_enter_ts),
-            "backoff_level": int(rt._backoff_level),
-            "healthy_probe_streak": int(rt._healthy_probe_streak),
-            "gpu_degraded_ts": float(rt._gpu_degraded_ts),
-            "gpu_backoff_level": int(rt._gpu_backoff_level),
+            "default_profile": pipeline_profile,
+            "profiles": profiles_payload,
+            "op_profiles": op_profiles if has_mixed_profiles else None,
+            "state": primary_ps.state,
+            "gpu_state": primary_ps.gpu_state,
+            "cpu_slowdown_ema": float(primary_ps.cpu_slowdown_ema),
+            "gpu_slowdown_ema": float(primary_ps.gpu_slowdown_ema),
+            "consecutive_preemptions": int(primary_ps.consecutive_preemptions),
+            "consecutive_slow_ops": int(primary_ps.consecutive_slow_ops),
+            "sticky_ops_done": int(primary_ps.sticky_ops_done),
+            "sticky_enter_ts": float(primary_ps.sticky_enter_ts),
+            "backoff_level": int(primary_ps.backoff_level),
+            "healthy_probe_streak": int(primary_ps.healthy_probe_streak),
+            "gpu_degraded_ts": float(primary_ps.gpu_degraded_ts),
+            "gpu_backoff_level": int(primary_ps.gpu_backoff_level),
             "pending_vulkan_sync": bool(rt._pending_vulkan_sync),
-            "total_ops_executed": int(rt._total_ops_executed),
-            "total_gpu_sticky_ops": int(rt._total_gpu_sticky_ops),
-            "total_preemptions": int(rt._total_preemptions),
-            "total_recoveries": int(rt._total_recoveries),
-            "total_gpu_degradations": int(rt._total_gpu_degradations),
-            "total_gpu_recoveries": int(rt._total_gpu_recoveries),
-            "total_gpu_probes": int(rt._total_gpu_probes),
+            "total_ops_executed": int(primary_ps.total_ops_executed),
+            "total_gpu_sticky_ops": int(primary_ps.total_gpu_sticky_ops),
+            "total_preemptions": int(primary_ps.total_preemptions),
+            "total_recoveries": int(primary_ps.total_recoveries),
+            "total_gpu_degradations": int(primary_ps.total_gpu_degradations),
+            "total_gpu_recoveries": int(primary_ps.total_gpu_recoveries),
+            "total_gpu_probes": int(primary_ps.total_gpu_probes),
             "gpu_busy": bool(gpu_busy),
             "gpu_busy_flag_addr": _u64_to_i64(gpu_busy_flag.data_ptr()) if gpu_busy_flag is not None else 0,
             "num_cpu_threads": int(num_cpu_threads) if num_cpu_threads is not None else 0,
@@ -1760,31 +2205,19 @@ class HandoffPipeline:
             "op_overrides": serialized_overrides,
         }
 
-        deg0 = rt._total_gpu_degradations
-        rec0 = rt._total_gpu_recoveries
-        prb0 = rt._total_gpu_probes
+        deg0 = sum(rt.get_profile_state(pname).total_gpu_degradations for pname in touched_profiles)
+        rec0 = sum(rt.get_profile_state(pname).total_gpu_recoveries for pname in touched_profiles)
+        prb0 = sum(rt.get_profile_state(pname).total_gpu_probes for pname in touched_profiles)
         native_res = run_fn(pipeline_id, run_cfg)
 
-        rt.state = str(native_res["state"])
-        rt.gpu_state = str(native_res["gpu_state"])
-        rt.cpu_slowdown_ema = float(native_res["cpu_slowdown_ema"])
-        rt.gpu_slowdown_ema = float(native_res["gpu_slowdown_ema"])
-        rt._consecutive_preemptions = int(native_res["consecutive_preemptions"])
-        rt._consecutive_slow_ops = int(native_res["consecutive_slow_ops"])
-        rt._sticky_ops_done = int(native_res["sticky_ops_done"])
-        rt._sticky_enter_ts = float(native_res["sticky_enter_ts"])
-        rt._backoff_level = int(native_res["backoff_level"])
-        rt._healthy_probe_streak = int(native_res["healthy_probe_streak"])
-        rt._gpu_degraded_ts = float(native_res["gpu_degraded_ts"])
-        rt._gpu_backoff_level = int(native_res["gpu_backoff_level"])
         rt._pending_vulkan_sync = bool(native_res["pending_vulkan_sync"])
-        rt._total_ops_executed = int(native_res["total_ops_executed"])
-        rt._total_gpu_sticky_ops = int(native_res["total_gpu_sticky_ops"])
-        rt._total_preemptions = int(native_res["total_preemptions"])
-        rt._total_recoveries = int(native_res["total_recoveries"])
-        rt._total_gpu_degradations = int(native_res["total_gpu_degradations"])
-        rt._total_gpu_recoveries = int(native_res["total_gpu_recoveries"])
-        rt._total_gpu_probes = int(native_res["total_gpu_probes"])
+        if "profiles" in native_res and native_res["profiles"] is not None:
+            raw_profiles = native_res["profiles"]
+            for pname in touched_profiles:
+                if pname in raw_profiles:
+                    _apply_serialized_profile_state(rt.get_profile_state(pname), raw_profiles[pname])
+        else:
+            _apply_serialized_profile_state(primary_ps, native_res)
 
         op_emas = native_res["op_gpu_emas"]
         op_obs = native_res["op_gpu_obs"]
@@ -1805,7 +2238,7 @@ class HandoffPipeline:
         records: list[PipelineOpRecord] = []
         if return_op_records:
             raw_records = native_res["records"]
-            for op, r in zip(self._ops, raw_records):
+            for idx, (op, r) in enumerate(zip(self._ops, raw_records)):
                 op_outputs = [self._uma_slots[out_name].cpu_tensor for out_name in op.outputs]
                 h_res = HandoffResult(
                     outputs=op_outputs,
@@ -1842,11 +2275,15 @@ class HandoffPipeline:
                         runtime_state_after=str(r["state_after"]),
                         start_device=str(r["start_device"]),
                         deferred_vulkan_sync=bool(r["deferred_vulkan_sync"]),
+                        profile=str(r["profile"]) if "profile" in r else op_profiles[idx],
                     )
                 )
 
         out_names = tuple(outputs) if outputs is not None else self._default_output_names()
         collected_outputs = {name: self._uma_slots[name].cpu_tensor for name in out_names}
+        deg1 = sum(rt.get_profile_state(pname).total_gpu_degradations for pname in touched_profiles)
+        rec1 = sum(rt.get_profile_state(pname).total_gpu_recoveries for pname in touched_profiles)
+        prb1 = sum(rt.get_profile_state(pname).total_gpu_probes for pname in touched_profiles)
         return PipelineResult(
             outputs=collected_outputs,
             op_records=records,
@@ -1856,13 +2293,14 @@ class HandoffPipeline:
             num_preempted_ops=int(native_res["num_preempted_ops"]),
             num_gpu_sticky_ops=int(native_res["num_gpu_sticky_ops"]),
             num_cpu_probe_ops=int(native_res["num_cpu_probe_ops"]),
-            final_runtime_state=rt.state,
-            cpu_slowdown_ema=rt.cpu_slowdown_ema,
-            gpu_slowdown_ema=rt.gpu_slowdown_ema,
-            final_gpu_state=rt.gpu_state,
-            num_gpu_degradations=rt._total_gpu_degradations - deg0,
-            num_gpu_recoveries=rt._total_gpu_recoveries - rec0,
-            num_gpu_probes=rt._total_gpu_probes - prb0,
+            final_runtime_state=primary_ps.state,
+            cpu_slowdown_ema=primary_ps.cpu_slowdown_ema,
+            gpu_slowdown_ema=primary_ps.gpu_slowdown_ema,
+            final_gpu_state=primary_ps.gpu_state,
+            num_gpu_degradations=deg1 - deg0,
+            num_gpu_recoveries=rec1 - rec0,
+            num_gpu_probes=prb1 - prb0,
+            profile=pipeline_profile,
         )
 
     def run(
@@ -1877,6 +2315,7 @@ class HandoffPipeline:
         policy: AdaptiveHandoffPolicy | None = None,
         op_overrides: dict[str, dict[str, Any]] | None = None,
         scalars: dict[str, Any] | None = None,
+        profile: str | None = None,
         return_op_records: bool = True,
     ) -> PipelineResult:
         """Execute all pipeline operators in sequence and return CPU-coherent outputs."""
@@ -1910,6 +2349,7 @@ class HandoffPipeline:
                 policy=policy,
                 op_overrides=op_overrides,
                 scalars=scalars,
+                profile=profile,
                 return_op_records=return_op_records,
                 t_total0=t_total0,
             )
@@ -1934,11 +2374,24 @@ class HandoffPipeline:
                     self._copy_if_needed(self._cpu_slots[name], src)
 
         overrides = op_overrides or {}
+        pipeline_profile, op_profiles, has_mixed_profiles = self._resolve_op_profiles(
+            num_cpu_threads=num_cpu_threads,
+            run_profile=profile,
+            op_overrides=overrides,
+        )
+        touched_profiles: list[str] = [pipeline_profile]
+        if has_mixed_profiles:
+            seen_p = {pipeline_profile}
+            for pname in op_profiles:
+                if pname not in seen_p:
+                    seen_p.add(pname)
+                    touched_profiles.append(pname)
+
         records: list[PipelineOpRecord] = []
         flush_ms = 0.0
-        deg0 = self.runtime._total_gpu_degradations
-        rec0 = self.runtime._total_gpu_recoveries
-        prb0 = self.runtime._total_gpu_probes
+        deg0 = sum(self.runtime.get_profile_state(pname).total_gpu_degradations for pname in touched_profiles)
+        rec0 = sum(self.runtime.get_profile_state(pname).total_gpu_recoveries for pname in touched_profiles)
+        prb0 = sum(self.runtime.get_profile_state(pname).total_gpu_probes for pname in touched_profiles)
         had_exception = False
         prev_vk_scale = self.runtime._active_vk_batch_scale
         prev_cpu_scale = self.runtime._active_cpu_batch_scale
@@ -1948,9 +2401,16 @@ class HandoffPipeline:
         try:
             for idx, op in enumerate(self._ops):
                 cur_gpu_busy = gpu_busy or (gpu_busy_flag is not None and int(gpu_busy_flag[0].item()) != 0)
+                cur_prof = op_profiles[idx]
+                next_prof = op_profiles[idx + 1] if idx + 1 < len(self._ops) else None
                 if not overrides and not scalars:
                     defer_sync = self._should_defer_sync_for_op(
-                        idx, gpu_busy_now=cur_gpu_busy, op_overrides=overrides, num_cpu_threads=num_cpu_threads
+                        idx,
+                        gpu_busy_now=cur_gpu_busy,
+                        op_overrides=overrides,
+                        num_cpu_threads=num_cpu_threads,
+                        cur_profile=cur_prof,
+                        next_profile=next_prof,
                     )
                     rec = self.runtime.run_op(
                         op.name,
@@ -1963,15 +2423,22 @@ class HandoffPipeline:
                         num_cpu_threads=num_cpu_threads,
                         overlap_gpu=overlap_gpu,
                         defer_vulkan_sync=defer_sync,
+                        profile=cur_prof,
                     )
                 else:
                     ov = dict(overrides.get(op.name, {})) if overrides else {}
+                    ov.pop("profile", None)
                     op_policy = ov.pop("policy", policy if policy is not None else op.policy)
                     op_scalars = ov.pop("scalars", None)
                     defer_sync = ov.pop(
                         "defer_vulkan_sync",
                         self._should_defer_sync_for_op(
-                            idx, gpu_busy_now=cur_gpu_busy, op_overrides=overrides, num_cpu_threads=num_cpu_threads
+                            idx,
+                            gpu_busy_now=cur_gpu_busy,
+                            op_overrides=overrides,
+                            num_cpu_threads=num_cpu_threads,
+                            cur_profile=cur_prof,
+                            next_profile=next_prof,
                         ),
                     )
                     call_args = cached_args[idx]
@@ -1992,6 +2459,7 @@ class HandoffPipeline:
                         num_cpu_threads=num_cpu_threads,
                         overlap_gpu=overlap_gpu,
                         defer_vulkan_sync=defer_sync,
+                        profile=cur_prof,
                         **ov,
                     )
                 records.append(rec)
@@ -2017,6 +2485,11 @@ class HandoffPipeline:
         num_sticky = sum(1 for r in records if r.start_device == "vulkan")
         num_probes = sum(1 for r in records if r.runtime_state_before == "cpu_probe")
 
+        primary_ps = self.runtime.get_profile_state(pipeline_profile)
+        deg1 = sum(self.runtime.get_profile_state(pname).total_gpu_degradations for pname in touched_profiles)
+        rec1 = sum(self.runtime.get_profile_state(pname).total_gpu_recoveries for pname in touched_profiles)
+        prb1 = sum(self.runtime.get_profile_state(pname).total_gpu_probes for pname in touched_profiles)
+
         total_ms = (time.perf_counter() - t_total0) * 1000.0
         return PipelineResult(
             outputs=collected_outputs,
@@ -2027,11 +2500,12 @@ class HandoffPipeline:
             num_preempted_ops=num_preempted,
             num_gpu_sticky_ops=num_sticky,
             num_cpu_probe_ops=num_probes,
-            final_runtime_state=self.runtime.state,
-            cpu_slowdown_ema=self.runtime.cpu_slowdown_ema,
-            gpu_slowdown_ema=self.runtime.gpu_slowdown_ema,
-            final_gpu_state=self.runtime.gpu_state,
-            num_gpu_degradations=self.runtime._total_gpu_degradations - deg0,
-            num_gpu_recoveries=self.runtime._total_gpu_recoveries - rec0,
-            num_gpu_probes=self.runtime._total_gpu_probes - prb0,
+            final_runtime_state=primary_ps.state,
+            cpu_slowdown_ema=primary_ps.cpu_slowdown_ema,
+            gpu_slowdown_ema=primary_ps.gpu_slowdown_ema,
+            final_gpu_state=primary_ps.gpu_state,
+            num_gpu_degradations=deg1 - deg0,
+            num_gpu_recoveries=rec1 - rec0,
+            num_gpu_probes=prb1 - prb0,
+            profile=pipeline_profile,
         )

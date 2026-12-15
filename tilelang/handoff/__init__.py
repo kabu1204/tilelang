@@ -22,6 +22,7 @@ from .llm_ops import (
     make_split_kv_decode_attention_kernels,
 )
 from .pipeline import (
+    DEFAULT_PROFILE,
     DevicePreference,
     GpuFallbackMode,
     GpuHealthState,
@@ -31,6 +32,7 @@ from .pipeline import (
     PipelineOpSpec,
     PipelineResult,
     RuntimeSnapshot,
+    WorkloadProfileState,
     has_native_handoff_pipeline,
 )
 from .quant import (
@@ -77,6 +79,7 @@ from .uma import (
 )
 
 __all__ = [
+    "DEFAULT_PROFILE",
     "AdaptiveHandoffPolicy",
     "DevicePreference",
     "GpuFallbackMode",
@@ -97,6 +100,7 @@ __all__ = [
     "RuntimeSnapshot",
     "StateBufferSpec",
     "UMABufferPair",
+    "WorkloadProfileState",
     "alloc_shared_uma_slots",
     "alloc_uma_tensor_pair",
     "apply_rope_reference",
